@@ -80,6 +80,7 @@ public:
         CRMatrix  A;         // matrix in CR format
         CSRMatrix P;         // prolongator  (num_rows × num_coarse)
         CSRMatrix R;         // restriction  (num_coarse × num_rows)
+        Vector    B;         // near-nullspace vector (propagated across levels)
         Vector    x;         // V-cycle solution workspace
         Vector    b;         // V-cycle rhs workspace
         Vector    residual;  // residual workspace

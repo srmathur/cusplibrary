@@ -376,6 +376,7 @@ void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
     levels.push_back(Level());
     levels.back().A = A_fine;
     levels.back().rho_DinvA = 0.0;
+    levels.back().B.assign(A_fine.num_rows, ValueType(1));
 
     while (levels.back().A.num_rows > min_level_size
            && levels.size() < max_levels_count)
@@ -406,6 +407,9 @@ void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
     using cusp::precond::aggregation::fit_candidates;
     using cusp::precond::aggregation::form_restriction;
 
+    // parent_lvl must be captured before any push_back
+    const size_t parent_lvl = levels.size() - 1;
+
     // Strength of connection (off-diagonal COO of strong entries)
     cusp::coo_matrix<IndexType, ValueType, MemorySpace> S;
     cr_strength(A, S, theta);
@@ -415,14 +419,16 @@ void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
     IndexVector roots(A.num_rows);
     aggregate(S, aggregates, roots);
 
-    // Tentative prolongator + coarse near-nullspace
+    // Tentative prolongator + coarse near-nullspace.
+    // levels[parent_lvl].B is the near-nullspace at this level (ones at level 0,
+    // B_coarse propagated from fit_candidates on all subsequent levels).
     CSRMatrix T;
-    Vector B_fine(A.num_rows, ValueType(1));
     Vector B_coarse;
-    fit_candidates(aggregates, B_fine, T, B_coarse);
+    fit_candidates(aggregates, levels[parent_lvl].B, T, B_coarse);
 
     // Spectral radius of D^{-1}A
     double rho = cr_estimate_rho_DinvA(A);
+    levels[parent_lvl].rho_DinvA = rho;
 
     // Smoothed prolongator
     CSRMatrix P;
@@ -432,15 +438,12 @@ void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
     CSRMatrix R;
     form_restriction(P, R);
 
-    // Galerkin product → coarse CR matrix
-    // Note: levels.push_back is safe because we reserved max_levels_count
-    // and the loop condition ensures levels.size() < max_levels_count.
-    size_t parent_lvl = levels.size() - 1;
-    levels[parent_lvl].rho_DinvA = rho;   // store before push_back
-
+    // Galerkin product → coarse CR matrix.
+    // push_back is safe because we reserved max_levels_count.
     levels.push_back(Level());
     cr_galerkin_product(A, P, R, levels.back().A);
     levels.back().rho_DinvA = 0.0;  // set when this level is extended
+    levels.back().B.swap(B_coarse); // propagate coarse near-nullspace
 
     levels[parent_lvl].P.swap(P);
     levels[parent_lvl].R.swap(R);
