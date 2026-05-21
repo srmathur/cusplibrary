@@ -39,6 +39,7 @@ struct array2d_format     : public dense_format  {};
 struct sparse_format      : public known_format  {};
 struct coo_format         : public sparse_format {};
 struct csr_format         : public sparse_format {};
+struct cr_format          : public sparse_format {};
 struct dia_format         : public sparse_format {};
 struct ell_format         : public sparse_format {};
 struct hyb_format         : public sparse_format {};
