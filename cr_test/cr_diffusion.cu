@@ -361,13 +361,16 @@ double verify_vs_poisson5pt(
 
 int main(int argc, char* argv[])
 {
-    if (argc != 3) {
-        std::cerr << "Usage: " << argv[0] << " <grid_size> <max_iter>\n";
+    if (argc < 3 || argc > 4) {
+        std::cerr << "Usage: " << argv[0] << " <grid_size> <max_iter> [standard|mis]\n";
+        std::cerr << "  standard  — standard_aggregate (better convergence, default)\n";
+        std::cerr << "  mis       — mis_aggregate (GPU default, faster build)\n";
         return 1;
     }
 
     const int    NX  = (int) std::atof(argv[1]);
     const int    max_iter = (int) std::atof(argv[2]);
+    const bool   use_standard_agg = (argc < 4 || std::string(argv[3]) != "mis");
     const int    NY  = NX;
     const int    nCells = NX * NY;
     const double mu  = 1.0;
@@ -521,10 +524,11 @@ int main(int argc, char* argv[])
     // ---- CR-native SA preconditioner build ----
     // Builds the AMG hierarchy directly from d_cr — no full-CSR copy of the
     // fine matrix is ever formed.
-    printf("[CR-SA preconditioner build]\n");
+    printf("[CR-SA preconditioner build  (agg=%s)]\n",
+           use_standard_agg ? "standard" : "mis");
     cpu.tic();
     cusp::precond::cr_smoothed_aggregation<int, double, cusp::device_memory>
-        M(d_cr);
+        M(d_cr, 0.0, 4.0/3.0, 10, 500, use_standard_agg);
     cudaDeviceSynchronize();
     double t_sa_ms = cpu.toc();
     printf("  Time:   %.1f ms  (wall clock, includes GPU work)\n", t_sa_ms);

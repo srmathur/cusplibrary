@@ -355,12 +355,14 @@ template <typename IndexType, typename ValueType, typename MemorySpace>
 cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
 ::cr_smoothed_aggregation(const CRMatrix& A,
                            double theta_, double omega_,
-                           size_t max_levels_, size_t min_coarse_)
+                           size_t max_levels_, size_t min_coarse_,
+                           bool standard_agg_)
     : cusp::linear_operator<ValueType, MemorySpace>(A.num_rows, A.num_cols),
       max_levels_count(max_levels_),
       min_level_size(min_coarse_),
       theta(theta_),
-      omega(omega_)
+      omega(omega_),
+      standard_agg(standard_agg_)
 {
     build_hierarchy(A);
 }
@@ -403,7 +405,8 @@ template <typename IndexType, typename ValueType, typename MemorySpace>
 void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
 ::extend_hierarchy(const CRMatrix& A)
 {
-    using cusp::precond::aggregation::aggregate;
+    using cusp::precond::aggregation::standard_aggregate;
+    using cusp::precond::aggregation::mis_aggregate;
     using cusp::precond::aggregation::fit_candidates;
     using cusp::precond::aggregation::form_restriction;
 
@@ -414,10 +417,15 @@ void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
     cusp::coo_matrix<IndexType, ValueType, MemorySpace> S;
     cr_strength(A, S, theta);
 
-    // Aggregate
+    // standard_aggregate produces more regular clusters (better convergence,
+    // slower build); mis_aggregate is the GPU default (more parallel, faster
+    // build but more CG iterations).  Controlled by the standard_agg flag.
     IndexVector aggregates(A.num_rows, IndexType(0));
     IndexVector roots(A.num_rows);
-    aggregate(S, aggregates, roots);
+    if (standard_agg)
+        standard_aggregate(S, aggregates, roots);
+    else
+        mis_aggregate(S, aggregates, roots);
 
     // Tentative prolongator + coarse near-nullspace.
     // levels[parent_lvl].B is the near-nullspace at this level (ones at level 0,

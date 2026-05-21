@@ -102,23 +102,28 @@ public:
 
     size_t max_levels_count;
     size_t min_level_size;
-    double theta;   ///< strength-of-connection threshold (0 = all strong)
-    double omega;   ///< Jacobi / prolongator smoothing weight
+    double theta;            ///< strength-of-connection threshold (0 = all strong)
+    double omega;            ///< Jacobi / prolongator smoothing weight
+    bool   standard_agg;    ///< true = standard_aggregate, false = mis_aggregate (GPU default)
     /*! \endcond */
 
     /*! \brief Construct from a CR matrix.
      *
-     * \param A          fine-level matrix in CR format
-     * \param theta      strength-of-connection threshold (default 0 = all strong)
-     * \param omega      Jacobi / prolongator smoothing weight (default 4/3)
-     * \param max_levels maximum number of AMG levels (default 10)
-     * \param min_coarse minimum coarse-grid size at which to stop coarsening (default 500)
+     * \param A               fine-level matrix in CR format
+     * \param theta           strength-of-connection threshold (default 0 = all strong)
+     * \param omega           Jacobi / prolongator smoothing weight (default 4/3)
+     * \param max_levels      maximum number of AMG levels (default 10)
+     * \param min_coarse      minimum coarse-grid size at which to stop coarsening (default 500)
+     * \param standard_agg    if true, use standard_aggregate (matches CPU path, better
+     *                        convergence); if false, use mis_aggregate (parallel-friendly
+     *                        GPU default, faster build but more CG iterations).  Default false.
      */
     cr_smoothed_aggregation(const CRMatrix& A,
                              double theta        = 0.0,
                              double omega        = 4.0/3.0,
                              size_t max_levels   = 10,
-                             size_t min_coarse   = 500);
+                             size_t min_coarse   = 500,
+                             bool   standard_agg = false);
 
     /*! \brief Apply one V-cycle as a preconditioner: x = M^{-1} b.
      *
