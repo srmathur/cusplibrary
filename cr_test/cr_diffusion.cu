@@ -11,9 +11,8 @@
  *    updated with atomicAdd directly into cr_matrix::diagonal_values.
  *  - Boundary faces have no off-diagonal entry; they only add to the diagonal of
  *    the interior cell (Dirichlet ghost-cell at u=0).
- *  - The assembled cr_matrix is passed directly to CG.
- *  - A full CSR (diagonal merged back in) is derived from the cr_matrix for the
- *    SA preconditioner, which does not yet understand cr_format.
+ *  - The assembled cr_matrix is passed directly to both CG and the CR-native
+ *    smoothed-aggregation preconditioner; no full-CSR copy is ever formed.
  *
  * Expected result: the assembled matrix is identical to cusp::gallery::poisson5pt
  * (diagonal = 4, off-diagonal = -1 for a unit-diffusivity uniform grid).
@@ -24,7 +23,7 @@
 #include <cusp/array1d.h>
 #include <cusp/monitor.h>
 #include <cusp/krylov/cg.h>
-#include <cusp/precond/aggregation/smoothed_aggregation.h>
+#include <cusp/precond/cr_smoothed_aggregation.h>
 #include <cusp/gallery/poisson.h>
 #include <cusp/print.h>
 
@@ -279,44 +278,6 @@ FaceArrays build_boundary_faces(int NX, int NY, double mu)
     return fa;
 }
 
-// ============================================================
-// CR → full CSR conversion (for SA preconditioner input)
-// ============================================================
-//
-// Inserts the diagonal back into each row in sorted column order.
-// Used only on the host before H2D transfer to build the SA hierarchy.
-
-cusp::csr_matrix<int,double,cusp::host_memory>
-cr_to_full_csr(const cusp::cr_matrix<int,double,cusp::host_memory>& A)
-{
-    int nRows = (int)A.num_rows;
-    cusp::csr_matrix<int,double,cusp::host_memory> B;
-    B.resize(nRows, (int)A.num_cols, (int)(A.num_entries + nRows));
-
-    int p = 0;
-    B.row_offsets[0] = 0;
-    for (int i = 0; i < nRows; i++) {
-        int rs = A.row_offsets[i];
-        int re = A.row_offsets[i + 1];
-        bool diag_written = false;
-        for (int jj = rs; jj < re; jj++) {
-            int j = A.column_indices[jj];
-            if (!diag_written && j > i) {
-                B.column_indices[p] = i;
-                B.values[p++] = A.diagonal_values[i];
-                diag_written = true;
-            }
-            B.column_indices[p] = j;
-            B.values[p++] = A.values[jj];
-        }
-        if (!diag_written) {
-            B.column_indices[p] = i;
-            B.values[p++] = A.diagonal_values[i];
-        }
-        B.row_offsets[i + 1] = p;
-    }
-    return B;
-}
 
 // ============================================================
 // Timing helpers
@@ -557,21 +518,17 @@ int main(int argc, char* argv[])
         printf("\n");
     }
 
-    // ---- SA preconditioner build ----
-    // Merge diagonal back into a full CSR for the SA (cr_format not yet supported there).
-    h_cr.values          = h_offdiag_vals;
-    h_cr.diagonal_values = h_diag_vals;
-    auto h_full_csr = cr_to_full_csr(h_cr);
-    cusp::csr_matrix<int, double, cusp::device_memory> d_full_csr(h_full_csr);
-
-    printf("[SA preconditioner build]\n");
+    // ---- CR-native SA preconditioner build ----
+    // Builds the AMG hierarchy directly from d_cr — no full-CSR copy of the
+    // fine matrix is ever formed.
+    printf("[CR-SA preconditioner build]\n");
     cpu.tic();
-    cusp::precond::aggregation::smoothed_aggregation<int, double, cusp::device_memory>
-        M(d_full_csr);
+    cusp::precond::cr_smoothed_aggregation<int, double, cusp::device_memory>
+        M(d_cr);
     cudaDeviceSynchronize();
     double t_sa_ms = cpu.toc();
     printf("  Time:   %.1f ms  (wall clock, includes GPU work)\n", t_sa_ms);
-    printf("  Levels: %zu\n\n", M.sa_levels.size());
+    printf("  Levels: %zu\n\n", M.levels.size());
 
     // ---- CG solve — uses d_cr directly via cusp::multiply(cr_format) ----
     const double cell_vol = hx * hy;
@@ -630,7 +587,7 @@ int main(int argc, char* argv[])
     printf("║  Sparsity build (CPU)  : %8.2f ms\n", t_sparsity_ms);
     printf("║  H2D transfer          : %8.2f ms\n", (double)(t_h2d_cr + t_h2d_faces));
     printf("║  Assembly (GPU, best)  : %8.3f ms\n", (double)t_total_min);
-    printf("║  SA build              : %8.1f ms\n", t_sa_ms);
+    printf("║  CR-SA build           : %8.1f ms\n", t_sa_ms);
     printf("║  CG solve (%3d iters)  : %8.2f ms\n", iters, (double)t_cg_ms);
     printf("╠══════════════════════════════════════════════╣\n");
     printf("║  Total                 : %8.2f ms\n", t_total_ms);

@@ -1,0 +1,143 @@
+/*
+ *  Copyright 2008-2014 NVIDIA Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ */
+
+/*! \file cr_smoothed_aggregation.h
+ *  \brief CR-native smoothed aggregation AMG preconditioner.
+ *
+ *  All multigrid levels store their matrices in CR format (CSR with explicit
+ *  diagonal).  No full-CSR copy of any level matrix is ever formed, avoiding
+ *  the O(nnz_fine) temporary that the generic SA path creates.
+ */
+
+#pragma once
+
+#include <cusp/detail/config.h>
+#include <cusp/linear_operator.h>
+#include <cusp/cr_matrix.h>
+#include <cusp/csr_matrix.h>
+#include <cusp/array1d.h>
+#include <cusp/array2d.h>
+
+#include <vector>
+
+namespace cusp
+{
+namespace precond
+{
+
+/*!
+ * \brief Algebraic multigrid preconditioner using CR format at every level.
+ *
+ * \tparam IndexType  integer index type (e.g. int)
+ * \tparam ValueType  floating-point value type (e.g. double)
+ * \tparam MemorySpace cusp::host_memory or cusp::device_memory
+ *
+ * \par Overview
+ * Smoothed-aggregation AMG where the fine matrix (and all coarse Galerkin
+ * products) are kept in cusp::cr_matrix format.  The key advantages over
+ * the generic cusp::precond::aggregation::smoothed_aggregation are:
+ *
+ *  - No copy of the fine matrix is ever made in full-CSR format.
+ *  - The prolongator-smoothing SpGEMM only involves A_offdiag (not D+A_offdiag).
+ *  - The Galerkin product is split into two CSR SpGEMMs plus a sparse add.
+ *  - All coarse matrices are in CR format, so the diagonal is free during
+ *    Jacobi sweeps (no cusp::extract_diagonal call).
+ *
+ * \par Usage
+ * \code
+ *   cusp::cr_matrix<int,double,cusp::device_memory> A;
+ *   // ... fill A ...
+ *   cusp::precond::cr_smoothed_aggregation<int,double,cusp::device_memory> M(A);
+ *   cusp::krylov::cg(A, x, b, monitor, M);
+ * \endcode
+ */
+template <typename IndexType, typename ValueType, typename MemorySpace>
+class cr_smoothed_aggregation
+    : public cusp::linear_operator<ValueType, MemorySpace>
+{
+public:
+    typedef cusp::cr_matrix<IndexType, ValueType, MemorySpace>  CRMatrix;
+    typedef cusp::csr_matrix<IndexType, ValueType, MemorySpace> CSRMatrix;
+    typedef cusp::array1d<ValueType, MemorySpace>               Vector;
+    typedef cusp::array1d<IndexType, MemorySpace>               IndexVector;
+
+    /* \cond */
+    struct Level
+    {
+        CRMatrix  A;         // matrix in CR format
+        CSRMatrix P;         // prolongator  (num_rows × num_coarse)
+        CSRMatrix R;         // restriction  (num_coarse × num_rows)
+        Vector    x;         // V-cycle solution workspace
+        Vector    b;         // V-cycle rhs workspace
+        Vector    residual;  // residual workspace
+        Vector    work;      // SpMV temp for Jacobi sweep
+        double    rho_DinvA; // spectral radius of D^{-1}A at this level
+    };
+    /* \endcond */
+
+    /*! Hierarchy of levels (index 0 = finest). */
+    std::vector<Level> levels;
+
+    /*! \cond */
+    // Host-side LU factorization of the coarsest matrix.
+    cusp::array2d<ValueType, cusp::host_memory> coarse_lu;
+    cusp::array1d<int,       cusp::host_memory> coarse_pivot;
+    // Host workspace for coarse solve (used when MemorySpace = device_memory).
+    mutable cusp::array1d<ValueType, cusp::host_memory> coarse_b_h;
+    mutable cusp::array1d<ValueType, cusp::host_memory> coarse_x_h;
+
+    size_t max_levels_count;
+    size_t min_level_size;
+    double theta;   ///< strength-of-connection threshold (0 = all strong)
+    double omega;   ///< Jacobi / prolongator smoothing weight
+    /*! \endcond */
+
+    /*! \brief Construct from a CR matrix.
+     *
+     * \param A          fine-level matrix in CR format
+     * \param theta      strength-of-connection threshold (default 0 = all strong)
+     * \param omega      Jacobi / prolongator smoothing weight (default 4/3)
+     * \param max_levels maximum number of AMG levels (default 10)
+     * \param min_coarse minimum coarse-grid size at which to stop coarsening (default 500)
+     */
+    cr_smoothed_aggregation(const CRMatrix& A,
+                             double theta        = 0.0,
+                             double omega        = 4.0/3.0,
+                             size_t max_levels   = 10,
+                             size_t min_coarse   = 500);
+
+    /*! \brief Apply one V-cycle as a preconditioner: x = M^{-1} b.
+     *
+     * \param b   right-hand side
+     * \param x   output (overwritten; initial value ignored)
+     */
+    template <typename Array1, typename Array2>
+    void operator()(const Array1& b, Array2& x);
+
+private:
+
+    void build_hierarchy(const CRMatrix& A_fine);
+    void extend_hierarchy(const CRMatrix& A);
+    void initialize_coarse_solver();
+    void vcycle(size_t lvl, const Vector& b, Vector& x);
+    void jacobi_sweep(Level& lev, const Vector& b, Vector& x);
+    void coarse_solve(const Vector& b, Vector& x) const;
+};
+
+} // namespace precond
+} // namespace cusp
+
+#include <cusp/precond/detail/cr_smoothed_aggregation.inl>
