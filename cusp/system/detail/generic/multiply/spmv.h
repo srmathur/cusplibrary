@@ -24,15 +24,18 @@
 
 #include <cusp/coo_matrix.h>
 #include <cusp/csr_matrix.h>
+#include <cusp/cr_matrix.h>
 #include <cusp/functional.h>
 
 #include <thrust/reduce.h>
+#include <thrust/transform.h>
 
 #include <thrust/system/detail/generic/tag.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/discard_iterator.h>
 #include <thrust/iterator/permutation_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
+#include <thrust/iterator/zip_iterator.h>
 
 namespace cusp
 {
@@ -288,6 +291,59 @@ void multiply(thrust::execution_policy<DerivedPolicy> &exec,
 {
     cusp::multiply(exec, A.ell, B, C, initialize, combine, reduce);
     cusp::multiply(exec, A.coo, B, C, ::cuda::std::identity{}, combine, reduce);
+}
+
+// Functor used by the generic CR SpMV to apply the diagonal in a thrust::transform.
+template<typename ValueType, typename UnaryFunction, typename BinaryFunction1, typename BinaryFunction2>
+struct cr_diag_init_functor
+{
+    UnaryFunction   initialize;
+    BinaryFunction1 combine;
+    BinaryFunction2 reduce;
+
+    cr_diag_init_functor(UnaryFunction init, BinaryFunction1 comb, BinaryFunction2 red)
+        : initialize(init), combine(comb), reduce(red) {}
+
+    // Tuple: (C[i], diag[i], B[i])
+    template<typename Tuple>
+    __host__ __device__
+    ValueType operator()(Tuple t) const
+    {
+        return reduce(initialize(ValueType(thrust::get<0>(t))),
+                      combine(ValueType(thrust::get<1>(t)), ValueType(thrust::get<2>(t))));
+    }
+};
+
+template <typename DerivedPolicy,
+          typename LinearOperator, typename MatrixOrVector1, typename MatrixOrVector2,
+          typename UnaryFunction,  typename BinaryFunction1, typename BinaryFunction2>
+void multiply(thrust::execution_policy<DerivedPolicy>& exec,
+              LinearOperator&  A,
+              MatrixOrVector1& B,
+              MatrixOrVector2& C,
+              UnaryFunction    initialize,
+              BinaryFunction1  combine,
+              BinaryFunction2  reduce,
+              cusp::cr_format,
+              cusp::array1d_format,
+              cusp::array1d_format)
+{
+    typedef typename MatrixOrVector2::value_type ValueType;
+
+    // Step 1: C[i] = reduce(initialize(C[i]), combine(diag[i], B[i]))
+    auto zip = thrust::make_zip_iterator(
+        thrust::make_tuple(C.begin(), A.diagonal_values.begin(), B.begin()));
+    thrust::transform(exec, zip, zip + A.num_rows, C.begin(),
+        cr_diag_init_functor<ValueType, UnaryFunction, BinaryFunction1, BinaryFunction2>(
+            initialize, combine, reduce));
+
+    // Step 2: off-diagonal CSR SpMV — accumulate into already-initialised C.
+    auto A_offdiag = cusp::make_csr_matrix_view(
+        A.num_rows, A.num_cols, A.num_entries,
+        cusp::make_array1d_view(A.row_offsets),
+        cusp::make_array1d_view(A.column_indices),
+        cusp::make_array1d_view(A.values));
+    cusp::multiply(exec, A_offdiag, B, C, ::cuda::std::identity{}, combine, reduce);
 }
 
 } // end namespace generic

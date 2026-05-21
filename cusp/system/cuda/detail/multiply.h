@@ -24,6 +24,7 @@
 #else
 #include <cusp/system/cuda/detail/multiply/coo_flat_spmv.h>
 #include <cusp/system/cuda/detail/multiply/csr_vector_spmv.h>
+#include <cusp/system/cuda/detail/multiply/cr_vector_spmv.h>
 #endif
 
 #include <cusp/system/cuda/detail/multiply/csr_block_spmv.h>
