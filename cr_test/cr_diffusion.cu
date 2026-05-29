@@ -5,6 +5,10 @@
  * discretised on a uniform NX×NY cell-centred FVM grid.
  *
  * Key ideas demonstrated:
+ *  - Sparsity pattern and face index maps are built once into a CRConnectivity
+ *    and shared across matrix instances; the H2D transfer for structural arrays
+ *    happens exactly once per CRConnectivity regardless of how many cr_matrix
+ *    instances reference it.
  *  - Off-diagonal CSR entries are face-indexed, so each CUDA thread writes its
  *    two off-diagonal slots directly without conflict.
  *  - Diagonal entries accumulate contributions from multiple faces, so they are
@@ -19,7 +23,7 @@
  */
 
 #include <cusp/cr_matrix.h>
-#include <cusp/csr_matrix.h>
+#include <cusp/cr_connectivity.h>
 #include <cusp/array1d.h>
 #include <cusp/monitor.h>
 #include <cusp/krylov/cg.h>
@@ -28,13 +32,13 @@
 #include <cusp/print.h>
 
 #include <thrust/device_vector.h>
-#include <thrust/host_vector.h>
 #include <thrust/fill.h>
 #include <thrust/copy.h>
 
 #include <cstdio>
 #include <cmath>
 #include <cassert>
+#include <memory>
 #include <vector>
 #include <algorithm>
 #include <chrono>
@@ -93,7 +97,7 @@ __global__ void fill_boundary_faces_kernel(
 }
 
 // ============================================================
-// Host-side CR sparsity construction for 2D uniform grid
+// Host-side CR connectivity construction for 2D uniform grid
 // ============================================================
 //
 // Cell numbering: c(i,j) = j*NX + i   (i = x-index, j = y-index)
@@ -103,60 +107,48 @@ __global__ void fill_boundary_faces_kernel(
 //   left:   j*NX+(i-1) [if i>0]
 //   right:  j*NX+(i+1) [if i<NX-1]
 //   above: (j+1)*NX+i  [if j<NY-1]
+//
+// Interior face numbering:
+//   Horizontal faces: fH(i,j) = j*NX + i,           j=0..NY-2, i=0..NX-1
+//   Vertical   faces: fV(i,j) = NX*(NY-1) + j*(NX-1) + i,  i=0..NX-2, j=0..NY-1
 
-cusp::cr_matrix<int, double, cusp::host_memory>
-build_2d_cr_host(int NX, int NY,
-                 std::vector<int>& offdiag01_idx_out,
-                 std::vector<int>& offdiag10_idx_out,
-                 int& nInteriorFaces_out)
+std::shared_ptr<cusp::CRConnectivity<int>>
+build_2d_cr_connectivity(int NX, int NY)
 {
-    const int nCells = NX * NY;
+    const int nCells  = NX * NY;
+    const int nHFaces = NX * (NY - 1);
+    const int nVFaces = (NX - 1) * NY;
+    const int nFaces  = nHFaces + nVFaces;
 
-    // ---- Build off-diagonal-only CSR row_offsets and column_indices ----
+    // ---- Off-diagonal CSR row_offsets ----
     std::vector<int> row_off(nCells + 1, 0);
-    for (int j = 0; j < NY; j++) {
+    for (int j = 0; j < NY; j++)
         for (int i = 0; i < NX; i++) {
-            int c = j*NX + i;
-            int nnz_row = 0;              // diagonal is NOT counted here
-            if (j > 0)    nnz_row++;
-            if (i > 0)    nnz_row++;
-            if (i < NX-1) nnz_row++;
-            if (j < NY-1) nnz_row++;
-            row_off[c + 1] = nnz_row;
+            int c = j*NX + i, nnz = 0;
+            if (j > 0)    nnz++;
+            if (i > 0)    nnz++;
+            if (i < NX-1) nnz++;
+            if (j < NY-1) nnz++;
+            row_off[c + 1] = nnz;
         }
-    }
     for (int c = 0; c < nCells; c++)
         row_off[c + 1] += row_off[c];
 
     const int nnz_offdiag = row_off[nCells];
     std::vector<int> col_idx(nnz_offdiag);
 
-    // Fill columns in sorted order (no diagonal column)
+    // Fill columns in sorted order (diagonal excluded)
     std::vector<int> ptr(row_off.begin(), row_off.begin() + nCells);
-    for (int j = 0; j < NY; j++) {
+    for (int j = 0; j < NY; j++)
         for (int i = 0; i < NX; i++) {
             int c = j*NX + i;
             if (j > 0)    col_idx[ptr[c]++] = (j-1)*NX + i;
             if (i > 0)    col_idx[ptr[c]++] =  j*NX + (i-1);
-            // diagonal skipped
             if (i < NX-1) col_idx[ptr[c]++] =  j*NX + (i+1);
             if (j < NY-1) col_idx[ptr[c]++] = (j+1)*NX + i;
         }
-    }
 
-    // ---- Build face→off-diagonal-values-index maps ----
-    // Horizontal interior faces: connect (i,j)↔(i,j+1)
-    //   flat index: fH(i,j) = j*NX + i,  j=0..NY-2, i=0..NX-1
-    // Vertical interior faces: connect (i,j)↔(i+1,j)
-    //   flat index: fV(i,j) = NX*(NY-1) + j*(NX-1) + i,  i=0..NX-2, j=0..NY-1
-
-    const int nHFaces   = NX * (NY - 1);
-    const int nVFaces   = (NX - 1) * NY;
-    const int nInterior = nHFaces + nVFaces;
-
-    std::vector<int> od01(nInterior), od10(nInterior);
-
-    // Find index of entry (row r, column c_target) in the off-diagonal values array
+    // ---- Face→off-diagonal-slot index maps ----
     auto find_col = [&](int r, int c_target) -> int {
         for (int k = row_off[r]; k < row_off[r + 1]; k++)
             if (col_idx[k] == c_target) return k;
@@ -164,40 +156,29 @@ build_2d_cr_host(int NX, int NY,
         return -1;
     };
 
+    auto conn = std::make_shared<cusp::CRConnectivity<int>>(
+        nCells, nCells, nnz_offdiag, nFaces);
+
+    thrust::copy(row_off.begin(), row_off.end(), conn->row_offsets.begin());
+    thrust::copy(col_idx.begin(), col_idx.end(), conn->column_indices.begin());
+
     // Horizontal interior faces
-    for (int j = 0; j < NY - 1; j++) {
+    for (int j = 0; j < NY - 1; j++)
         for (int i = 0; i < NX; i++) {
-            int f  = j*NX + i;
-            int c0 = j*NX + i;
-            int c1 = (j+1)*NX + i;
-            od01[f] = find_col(c0, c1);
-            od10[f] = find_col(c1, c0);
+            int f = j*NX + i;
+            conn->offdiag01_idx[f] = find_col(j*NX + i,   (j+1)*NX + i);
+            conn->offdiag10_idx[f] = find_col((j+1)*NX+i,  j*NX + i);
         }
-    }
 
     // Vertical interior faces
-    for (int j = 0; j < NY; j++) {
+    for (int j = 0; j < NY; j++)
         for (int i = 0; i < NX - 1; i++) {
-            int f  = nHFaces + j*(NX-1) + i;
-            int c0 = j*NX + i;
-            int c1 = j*NX + (i+1);
-            od01[f] = find_col(c0, c1);
-            od10[f] = find_col(c1, c0);
+            int f = nHFaces + j*(NX-1) + i;
+            conn->offdiag01_idx[f] = find_col(j*NX + i,   j*NX + (i+1));
+            conn->offdiag10_idx[f] = find_col(j*NX+(i+1), j*NX + i);
         }
-    }
 
-    // ---- Assemble cr_matrix (values zeroed; kernels will fill them) ----
-    cusp::cr_matrix<int, double, cusp::host_memory> A;
-    A.resize(nCells, nCells, nnz_offdiag);
-    thrust::copy(row_off.begin(), row_off.end(), A.row_offsets.begin());
-    thrust::copy(col_idx.begin(), col_idx.end(), A.column_indices.begin());
-    thrust::fill(A.values.begin(),          A.values.end(),          0.0);
-    thrust::fill(A.diagonal_values.begin(), A.diagonal_values.end(), 0.0);
-
-    offdiag01_idx_out  = std::move(od01);
-    offdiag10_idx_out  = std::move(od10);
-    nInteriorFaces_out = nInterior;
-    return A;
+    return conn;
 }
 
 // ============================================================
@@ -208,7 +189,6 @@ build_2d_cr_host(int NX, int NY,
 //   h_x = 1/NX, h_y = 1/NY
 //   FVM diffusion coefficient for one face:
 //     diffMetric = |Af|² / dot(Af, ds)
-//     diffCoeff  = mu * diffMetric
 //
 //   horizontal face: diffMetric = h_x/h_y
 //   vertical   face: diffMetric = h_y/h_x
@@ -312,7 +292,7 @@ std::pair<float,float> run_assembly(
     int nInt, int nBnd, int block,
     int* p_ic0, int* p_ic1, double* p_idc,
     int* p_bc0, double* p_bdc,
-    int* p_od01, int* p_od10,
+    const int* p_od01, const int* p_od10,
     double* p_offdiag_vals,
     double* p_diag_vals)
 {
@@ -336,7 +316,7 @@ std::pair<float,float> run_assembly(
 // ============================================================
 
 double verify_vs_poisson5pt(
-    const cusp::cr_matrix<int,double,cusp::host_memory>& A,
+    const cusp::CRConnectivity<int>&                     conn,
     const cusp::array1d<double,cusp::host_memory>&       h_offdiag_vals,
     const cusp::array1d<double,cusp::host_memory>&       h_diag_vals,
     int NX, int NY)
@@ -345,11 +325,8 @@ double verify_vs_poisson5pt(
     int nCells = NX * NY;
 
     for (int c = 0; c < nCells; c++) {
-        // Check diagonal
         max_err = std::max(max_err, std::abs(h_diag_vals[c] - 4.0));
-
-        // Check off-diagonal entries (all should be -1)
-        for (int k = A.row_offsets[c]; k < A.row_offsets[c+1]; k++)
+        for (int k = conn.row_offsets[c]; k < conn.row_offsets[c+1]; k++)
             max_err = std::max(max_err, std::abs(h_offdiag_vals[k] - (-1.0)));
     }
     return max_err;
@@ -388,35 +365,34 @@ int main(int argc, char* argv[])
     printf("\n=== 2D diffusion CR assembly + CG+SA solve ===\n");
     printf("Grid: %d x %d  |  cells: %d  |  mu: %.1f\n\n", NX, NY, nCells, mu);
 
-    // ---- Build CR sparsity on host ----
+    // ---- Build CR connectivity on host ----
     CpuTimer cpu;
     cpu.tic();
-    std::vector<int> h_od01_vec, h_od10_vec;
-    int nInteriorFaces;
-    auto h_cr = build_2d_cr_host(NX, NY, h_od01_vec, h_od10_vec, nInteriorFaces);
+    auto conn = build_2d_cr_connectivity(NX, NY);
     double t_sparsity_ms = cpu.toc();
 
-    const int nnz_offdiag = (int)h_cr.num_entries;
-    const int nnz_total   = nnz_offdiag + nCells;   // including diagonal
+    const int nnz_offdiag  = (int)conn->num_entries;
+    const int nInteriorFaces = (int)conn->num_faces;
+    const int nnz_total    = nnz_offdiag + nCells;
 
     printf("[Sparsity build — CPU]\n");
     printf("  off-diag nnz = %d   total nnz = %d   interior faces = %d   avg off-diag/row = %.2f\n",
            nnz_offdiag, nnz_total, nInteriorFaces, (double)nnz_offdiag / nCells);
     printf("  time: %.2f ms\n\n", t_sparsity_ms);
 
-    // ---- H2D transfer: CR structure + face index arrays ----
+    // ---- H2D transfer: CR structure (via connectivity) + face index maps ----
+    //
+    // Constructing d_cr from conn triggers H2D for row_offsets and column_indices
+    // inside CRConnectivity (lazily, on first access, cached for future matrices).
+    // Prefetching offdiag*_idx here so the first kernel launch doesn't pay for it.
     GpuTimer gpu;
     gpu.tic();
 
-    cusp::cr_matrix<int, double, cusp::device_memory> d_cr;
-    d_cr.resize(h_cr.num_rows, h_cr.num_cols, h_cr.num_entries);
-    thrust::copy(h_cr.row_offsets.begin(),    h_cr.row_offsets.end(),    d_cr.row_offsets.begin());
-    thrust::copy(h_cr.column_indices.begin(), h_cr.column_indices.end(), d_cr.column_indices.begin());
-    thrust::fill(d_cr.values.begin(),          d_cr.values.end(),          0.0);
-    thrust::fill(d_cr.diagonal_values.begin(), d_cr.diagonal_values.end(), 0.0);
+    cusp::cr_matrix<int, double, cusp::device_memory> d_cr(conn);
 
-    thrust::device_vector<int> d_od01(h_od01_vec.begin(), h_od01_vec.end());
-    thrust::device_vector<int> d_od10(h_od10_vec.begin(), h_od10_vec.end());
+    // Prefetch face index maps; device_* methods are no-ops on subsequent calls.
+    conn->device_offdiag01_idx();
+    conn->device_offdiag10_idx();
 
     float t_h2d_cr = gpu.toc();
 
@@ -433,8 +409,7 @@ int main(int argc, char* argv[])
     float t_h2d_faces = gpu.toc();
 
     size_t cr_h2d_bytes =
-        (size_t)(nCells + 1 + nnz_offdiag + nInteriorFaces * 2) * sizeof(int)
-        + (size_t)(nnz_offdiag + nCells) * sizeof(double);
+        (size_t)(nCells + 1 + nnz_offdiag + nInteriorFaces * 2) * sizeof(int);
     size_t face_h2d_bytes =
         (size_t)(nInt * 2 + nBnd) * sizeof(int)
         + (size_t)(nInt + nBnd) * sizeof(double);
@@ -453,8 +428,8 @@ int main(int argc, char* argv[])
     double* p_idc          = d_idc.data().get();
     int*    p_bc0          = d_bc0.data().get();
     double* p_bdc          = d_bdc.data().get();
-    int*    p_od01         = d_od01.data().get();
-    int*    p_od10         = d_od10.data().get();
+    const int*    p_od01         = conn->device_offdiag01_idx().data().get();
+    const int*    p_od10         = conn->device_offdiag10_idx().data().get();
     double* p_offdiag_vals = d_cr.values.data().get();
     double* p_diag_vals    = d_cr.diagonal_values.data().get();
 
@@ -509,21 +484,19 @@ int main(int argc, char* argv[])
     cudaDeviceSynchronize();
     cusp::array1d<double, cusp::host_memory> h_offdiag_vals(d_cr.values);
     cusp::array1d<double, cusp::host_memory> h_diag_vals(d_cr.diagonal_values);
-    double max_err = verify_vs_poisson5pt(h_cr, h_offdiag_vals, h_diag_vals, NX, NY);
+    double max_err = verify_vs_poisson5pt(*conn, h_offdiag_vals, h_diag_vals, NX, NY);
     printf("[Verification vs. poisson5pt]\n");
     printf("  Max abs error: %e  (%s)\n\n",
            max_err, max_err < 1e-12 ? "PASS" : "FAIL");
     if (max_err >= 1e-12) {
         printf("  Row 0 diagonal: %.4f\n", h_diag_vals[0]);
         printf("  Row 0 off-diag: ");
-        for (int k = h_cr.row_offsets[0]; k < h_cr.row_offsets[1]; k++)
-            printf("col=%d val=%.2f  ", h_cr.column_indices[k], h_offdiag_vals[k]);
+        for (int k = conn->row_offsets[0]; k < conn->row_offsets[1]; k++)
+            printf("col=%d val=%.2f  ", conn->column_indices[k], h_offdiag_vals[k]);
         printf("\n");
     }
 
     // ---- CR-native SA preconditioner build ----
-    // Builds the AMG hierarchy directly from d_cr — no full-CSR copy of the
-    // fine matrix is ever formed.
     printf("[CR-SA preconditioner build  (agg=%s)]\n",
            use_standard_agg ? "standard" : "mis");
     cpu.tic();
