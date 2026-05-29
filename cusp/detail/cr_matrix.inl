@@ -16,6 +16,8 @@
 
 #include <cusp/format_utils.h>
 
+#include <type_traits>
+
 namespace cusp
 {
 
@@ -25,6 +27,23 @@ template <typename T1, typename T2> void convert(const T1&, T2&);
 //////////////////
 // Constructors //
 //////////////////
+
+template <typename IndexType, typename ValueType, class MemorySpace, typename DiagValueType>
+cr_matrix<IndexType,ValueType,MemorySpace,DiagValueType>
+::cr_matrix(std::shared_ptr<const CRConnectivity<IndexType>> conn)
+    : Parent(conn->num_rows, conn->num_cols, conn->num_entries),
+      values(conn->num_entries, ValueType(0)),
+      diagonal_values(conn->num_rows, DiagValueType(0)),
+      connectivity(conn)
+{
+    if constexpr (std::is_same_v<MemorySpace, cusp::device_memory>) {
+        row_offsets    = conn->device_row_offsets();
+        column_indices = conn->device_column_indices();
+    } else {
+        row_offsets    = conn->row_offsets;
+        column_indices = conn->column_indices;
+    }
+}
 
 template <typename IndexType, typename ValueType, class MemorySpace, typename DiagValueType>
 template <typename MatrixType>

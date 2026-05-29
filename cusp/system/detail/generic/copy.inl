@@ -67,6 +67,19 @@ void copy(thrust::execution_policy<DerivedPolicy>& exec,
 template <typename DerivedPolicy, typename T1, typename T2>
 void copy(thrust::execution_policy<DerivedPolicy>& exec,
           const T1& src, T2& dst,
+          cusp::cr_format,
+          cusp::cr_format)
+{
+    copy_matrix_dimensions(src, dst);
+    cusp::copy(exec, src.row_offsets,    dst.row_offsets);
+    cusp::copy(exec, src.column_indices, dst.column_indices);
+    cusp::copy(exec, src.values,         dst.values);
+    cusp::copy(exec, src.diagonal_values, dst.diagonal_values);
+}
+
+template <typename DerivedPolicy, typename T1, typename T2>
+void copy(thrust::execution_policy<DerivedPolicy>& exec,
+          const T1& src, T2& dst,
           cusp::dia_format,
           cusp::dia_format)
 {

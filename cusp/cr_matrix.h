@@ -37,10 +37,13 @@
 
 #include <cusp/array1d.h>
 #include <cusp/memory.h>
+#include <cusp/cr_connectivity.h>
 
 #include <cusp/detail/format.h>
 #include <cusp/detail/matrix_base.h>
 #include <cusp/detail/type_traits.h>
+
+#include <memory>
 
 namespace cusp
 {
@@ -174,6 +177,9 @@ public:
     /*! Storage for the diagonal values (length num_rows). */
     diagonal_values_array_type diagonal_values;
 
+    /*! Shared reference to the connectivity from which this matrix was built (may be null). */
+    std::shared_ptr<const CRConnectivity<IndexType>> connectivity;
+
     /*! Construct an empty \p cr_matrix. */
     cr_matrix(void) {}
 
@@ -189,6 +195,23 @@ public:
           column_indices(num_entries),
           values(num_entries),
           diagonal_values(num_rows) {}
+
+    /*! Construct a \p cr_matrix from a \p CRConnectivity instance.
+     *
+     *  The row/column structure is initialised from \p conn (using the
+     *  appropriate host or device arrays for \c MemorySpace).  The H2D
+     *  transfer for the structural arrays is performed inside
+     *  \p CRConnectivity on the first call and cached; subsequent matrices
+     *  constructed from the same connectivity reuse those device copies.
+     *  \c values and \c diagonal_values are zero-initialised.
+     *
+     *  \param conn  Shared pointer to a (host-built) \p CRConnectivity.
+     */
+    cr_matrix(std::shared_ptr<const CRConnectivity<IndexType>> conn);
+
+    /*! Overload accepting a non-const shared_ptr (delegates to the const version). */
+    cr_matrix(std::shared_ptr<CRConnectivity<IndexType>> conn)
+        : cr_matrix(std::shared_ptr<const CRConnectivity<IndexType>>(std::move(conn))) {}
 
     /*! Construct a \p cr_matrix from another matrix.
      *
