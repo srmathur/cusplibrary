@@ -112,7 +112,7 @@ __global__ void fill_boundary_faces_kernel(
 //   Horizontal faces: fH(i,j) = j*NX + i,           j=0..NY-2, i=0..NX-1
 //   Vertical   faces: fV(i,j) = NX*(NY-1) + j*(NX-1) + i,  i=0..NX-2, j=0..NY-1
 
-std::shared_ptr<cusp::CRConnectivity<int>>
+std::shared_ptr<cusp::CRConnectivity<int, cusp::device_memory>>
 build_2d_cr_connectivity(int NX, int NY)
 {
     const int nCells  = NX * NY;
@@ -156,27 +156,32 @@ build_2d_cr_connectivity(int NX, int NY)
         return -1;
     };
 
-    auto conn = std::make_shared<cusp::CRConnectivity<int>>(
-        nCells, nCells, nnz_offdiag, nFaces);
-
-    thrust::copy(row_off.begin(), row_off.end(), conn->row_offsets.begin());
-    thrust::copy(col_idx.begin(), col_idx.end(), conn->column_indices.begin());
+    // Build face index maps on host, then batch-upload everything to device.
+    std::vector<int> od01(nFaces), od10(nFaces);
 
     // Horizontal interior faces
     for (int j = 0; j < NY - 1; j++)
         for (int i = 0; i < NX; i++) {
             int f = j*NX + i;
-            conn->offdiag01_idx[f] = find_col(j*NX + i,   (j+1)*NX + i);
-            conn->offdiag10_idx[f] = find_col((j+1)*NX+i,  j*NX + i);
+            od01[f] = find_col(j*NX + i,   (j+1)*NX + i);
+            od10[f] = find_col((j+1)*NX+i,  j*NX + i);
         }
 
     // Vertical interior faces
     for (int j = 0; j < NY; j++)
         for (int i = 0; i < NX - 1; i++) {
             int f = nHFaces + j*(NX-1) + i;
-            conn->offdiag01_idx[f] = find_col(j*NX + i,   j*NX + (i+1));
-            conn->offdiag10_idx[f] = find_col(j*NX+(i+1), j*NX + i);
+            od01[f] = find_col(j*NX + i,   j*NX + (i+1));
+            od10[f] = find_col(j*NX+(i+1), j*NX + i);
         }
+
+    // Allocate device connectivity and H2D-copy all four index arrays in one shot.
+    auto conn = std::make_shared<cusp::CRConnectivity<int, cusp::device_memory>>(
+        nCells, nCells, nnz_offdiag, nFaces);
+    thrust::copy(row_off.begin(), row_off.end(), conn->row_offsets.begin());
+    thrust::copy(col_idx.begin(), col_idx.end(), conn->column_indices.begin());
+    thrust::copy(od01.begin(),    od01.end(),    conn->offdiag01_idx.begin());
+    thrust::copy(od10.begin(),    od10.end(),    conn->offdiag10_idx.begin());
 
     return conn;
 }
@@ -316,9 +321,9 @@ std::pair<float,float> run_assembly(
 // ============================================================
 
 double verify_vs_poisson5pt(
-    const cusp::CRConnectivity<int>&                     conn,
-    const cusp::array1d<double,cusp::host_memory>&       h_offdiag_vals,
-    const cusp::array1d<double,cusp::host_memory>&       h_diag_vals,
+    const cusp::array1d<int,    cusp::host_memory>&      h_row_offsets,
+    const cusp::array1d<double, cusp::host_memory>&      h_offdiag_vals,
+    const cusp::array1d<double, cusp::host_memory>&      h_diag_vals,
     int NX, int NY)
 {
     double max_err = 0.0;
@@ -326,7 +331,7 @@ double verify_vs_poisson5pt(
 
     for (int c = 0; c < nCells; c++) {
         max_err = std::max(max_err, std::abs(h_diag_vals[c] - 4.0));
-        for (int k = conn.row_offsets[c]; k < conn.row_offsets[c+1]; k++)
+        for (int k = h_row_offsets[c]; k < h_row_offsets[c+1]; k++)
             max_err = std::max(max_err, std::abs(h_offdiag_vals[k] - (-1.0)));
     }
     return max_err;
@@ -365,8 +370,15 @@ int main(int argc, char* argv[])
     printf("\n=== 2D diffusion CR assembly + CG+SA solve ===\n");
     printf("Grid: %d x %d  |  cells: %d  |  mu: %.1f\n\n", NX, NY, nCells, mu);
 
-    // ---- Build CR connectivity on host ----
+    // ---- Build CR connectivity (includes H2D upload) ----
+    //
+    // build_2d_cr_connectivity constructs the sparsity pattern on CPU and
+    // uploads all four index arrays to a device CRConnectivity in one batch.
+    // Constructing d_cr from the device connectivity binds const views with
+    // no additional data copies.
     CpuTimer cpu;
+    GpuTimer gpu;
+    gpu.tic();
     cpu.tic();
     auto conn = build_2d_cr_connectivity(NX, NY);
     double t_sparsity_ms = cpu.toc();
@@ -375,24 +387,7 @@ int main(int argc, char* argv[])
     const int nInteriorFaces = (int)conn->num_faces;
     const int nnz_total    = nnz_offdiag + nCells;
 
-    printf("[Sparsity build — CPU]\n");
-    printf("  off-diag nnz = %d   total nnz = %d   interior faces = %d   avg off-diag/row = %.2f\n",
-           nnz_offdiag, nnz_total, nInteriorFaces, (double)nnz_offdiag / nCells);
-    printf("  time: %.2f ms\n\n", t_sparsity_ms);
-
-    // ---- H2D transfer: CR structure (via connectivity) + face index maps ----
-    //
-    // Constructing d_cr from conn triggers H2D for row_offsets and column_indices
-    // inside CRConnectivity (lazily, on first access, cached for future matrices).
-    // Prefetching offdiag*_idx here so the first kernel launch doesn't pay for it.
-    GpuTimer gpu;
-    gpu.tic();
-
     cusp::cr_matrix<int, double, cusp::device_memory> d_cr(conn);
-
-    // Prefetch face index maps; device_* methods are no-ops on subsequent calls.
-    conn->device_offdiag01_idx();
-    conn->device_offdiag10_idx();
 
     float t_h2d_cr = gpu.toc();
 
@@ -414,15 +409,18 @@ int main(int argc, char* argv[])
         (size_t)(nInt * 2 + nBnd) * sizeof(int)
         + (size_t)(nInt + nBnd) * sizeof(double);
 
-    printf("[H2D transfer]\n");
-    printf("  CR structure:   %.2f ms   (%.1f MB  →  %.1f GB/s)\n",
+    printf("[Sparsity build + H2D — CPU+GPU]\n");
+    printf("  off-diag nnz = %d   total nnz = %d   interior faces = %d   avg off-diag/row = %.2f\n",
+           nnz_offdiag, nnz_total, nInteriorFaces, (double)nnz_offdiag / nCells);
+    printf("  connectivity build+upload: %.2f ms   (%.1f MB  →  %.1f GB/s)\n",
            t_h2d_cr, cr_h2d_bytes / 1e6,
            cr_h2d_bytes / 1e9 / (t_h2d_cr * 1e-3));
     printf("  Face arrays:    %.2f ms   (%.1f MB  →  %.1f GB/s)\n\n",
            t_h2d_faces, face_h2d_bytes / 1e6,
            face_h2d_bytes / 1e9 / (t_h2d_faces * 1e-3));
 
-    // Raw device pointers for kernel calls
+    // Raw device pointers for kernel calls.
+    // conn is device_memory, so device_offdiag*_idx() returns a const ref (no H2D).
     int*    p_ic0          = d_ic0.data().get();
     int*    p_ic1          = d_ic1.data().get();
     double* p_idc          = d_idc.data().get();
@@ -484,15 +482,18 @@ int main(int argc, char* argv[])
     cudaDeviceSynchronize();
     cusp::array1d<double, cusp::host_memory> h_offdiag_vals(d_cr.values);
     cusp::array1d<double, cusp::host_memory> h_diag_vals(d_cr.diagonal_values);
-    double max_err = verify_vs_poisson5pt(*conn, h_offdiag_vals, h_diag_vals, NX, NY);
+    // Download structural arrays for host-side verification (conn is device memory).
+    cusp::array1d<int, cusp::host_memory> h_row_offsets(conn->row_offsets);
+    cusp::array1d<int, cusp::host_memory> h_col_indices(conn->column_indices);
+    double max_err = verify_vs_poisson5pt(h_row_offsets, h_offdiag_vals, h_diag_vals, NX, NY);
     printf("[Verification vs. poisson5pt]\n");
     printf("  Max abs error: %e  (%s)\n\n",
            max_err, max_err < 1e-12 ? "PASS" : "FAIL");
     if (max_err >= 1e-12) {
         printf("  Row 0 diagonal: %.4f\n", h_diag_vals[0]);
         printf("  Row 0 off-diag: ");
-        for (int k = conn->row_offsets[0]; k < conn->row_offsets[1]; k++)
-            printf("col=%d val=%.2f  ", conn->column_indices[k], h_offdiag_vals[k]);
+        for (int k = h_row_offsets[0]; k < h_row_offsets[1]; k++)
+            printf("col=%d val=%.2f  ", h_col_indices[k], h_offdiag_vals[k]);
         printf("\n");
     }
 

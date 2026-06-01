@@ -71,9 +71,10 @@ void copy(thrust::execution_policy<DerivedPolicy>& exec,
           cusp::cr_format)
 {
     copy_matrix_dimensions(src, dst);
-    cusp::copy(exec, src.row_offsets,    dst.row_offsets);
-    cusp::copy(exec, src.column_indices, dst.column_indices);
-    cusp::copy(exec, src.values,         dst.values);
+    // Structural arrays are const views — rebind rather than copy data.
+    dst.row_offsets    = src.row_offsets;
+    dst.column_indices = src.column_indices;
+    cusp::copy(exec, src.values,          dst.values);
     cusp::copy(exec, src.diagonal_values, dst.diagonal_values);
 }
 

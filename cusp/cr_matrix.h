@@ -137,13 +137,15 @@ private:
 public:
 
     /*! \cond */
-    typedef typename cusp::array1d<IndexType,     MemorySpace> row_offsets_array_type;
-    typedef typename cusp::array1d<IndexType,     MemorySpace> column_indices_array_type;
+    // Structural arrays are const views into CRConnectivity — no copying of sparsity data.
+    typedef typename cusp::array1d<IndexType,     MemorySpace>::const_view row_offsets_array_type;
+    typedef typename cusp::array1d<IndexType,     MemorySpace>::const_view column_indices_array_type;
     typedef typename cusp::array1d<ValueType,     MemorySpace> values_array_type;
     typedef typename cusp::array1d<DiagValueType, MemorySpace> diagonal_values_array_type;
 
     typedef typename cusp::cr_matrix<IndexType, ValueType, MemorySpace, DiagValueType> container;
 
+    // view: const structural arrays (can't modify sparsity through a view), mutable value arrays.
     typedef typename cusp::cr_matrix_view<
             typename row_offsets_array_type::view,
             typename column_indices_array_type::view,
@@ -177,71 +179,23 @@ public:
     /*! Storage for the diagonal values (length num_rows). */
     diagonal_values_array_type diagonal_values;
 
-    /*! Shared reference to the connectivity from which this matrix was built (may be null). */
-    std::shared_ptr<const CRConnectivity<IndexType>> connectivity;
+    /*! Shared reference to the connectivity that owns the sparsity structure.
+     *  Always has the same \c MemorySpace as the matrix. */
+    std::shared_ptr<const CRConnectivity<IndexType, MemorySpace>> connectivity;
 
-    /*! Construct an empty \p cr_matrix. */
-    cr_matrix(void) {}
-
-    /*! Construct a \p cr_matrix with a specific shape and number of off-diagonal nonzero entries.
+    /*! Construct a \p cr_matrix from a \p CRConnectivity<IndexType, MemorySpace>.
      *
-     *  \param num_rows    Number of rows (== num_cols for a square matrix).
-     *  \param num_cols    Number of columns.
-     *  \param num_entries Number of off-diagonal nonzero entries.
+     *  \c row_offsets and \c column_indices are bound as const views into \p conn —
+     *  no structural data is copied.  \c values and \c diagonal_values are
+     *  zero-initialised as owning arrays.
+     *
+     *  \param conn  Shared pointer to a \p CRConnectivity with the same \c MemorySpace.
      */
-    cr_matrix(size_t num_rows, size_t num_cols, size_t num_entries)
-        : Parent(num_rows, num_cols, num_entries),
-          row_offsets(num_rows + 1),
-          column_indices(num_entries),
-          values(num_entries),
-          diagonal_values(num_rows) {}
-
-    /*! Construct a \p cr_matrix from a \p CRConnectivity instance.
-     *
-     *  The row/column structure is initialised from \p conn (using the
-     *  appropriate host or device arrays for \c MemorySpace).  The H2D
-     *  transfer for the structural arrays is performed inside
-     *  \p CRConnectivity on the first call and cached; subsequent matrices
-     *  constructed from the same connectivity reuse those device copies.
-     *  \c values and \c diagonal_values are zero-initialised.
-     *
-     *  \param conn  Shared pointer to a (host-built) \p CRConnectivity.
-     */
-    cr_matrix(std::shared_ptr<const CRConnectivity<IndexType>> conn);
+    cr_matrix(std::shared_ptr<const CRConnectivity<IndexType, MemorySpace>> conn);
 
     /*! Overload accepting a non-const shared_ptr (delegates to the const version). */
-    cr_matrix(std::shared_ptr<CRConnectivity<IndexType>> conn)
-        : cr_matrix(std::shared_ptr<const CRConnectivity<IndexType>>(std::move(conn))) {}
-
-    /*! Construct a \p cr_matrix from another matrix.
-     *
-     *  \tparam MatrixType Type of input matrix used to create this \p cr_matrix.
-     *  \param  matrix     Another sparse or dense matrix.
-     */
-    template <typename MatrixType>
-    cr_matrix(const MatrixType& matrix);
-
-    /*! Resize matrix dimensions and underlying storage.
-     *
-     *  \param num_rows    Number of rows.
-     *  \param num_cols    Number of columns.
-     *  \param num_entries Number of off-diagonal nonzero entries.
-     */
-    void resize(size_t num_rows, size_t num_cols, size_t num_entries);
-
-    /*! Swap the contents of two \p cr_matrix objects.
-     *
-     *  \param matrix Another \p cr_matrix with the same template parameters.
-     */
-    void swap(cr_matrix& matrix);
-
-    /*! Assignment from another matrix.
-     *
-     *  \tparam MatrixType Type of input matrix.
-     *  \param  matrix     Another sparse or dense matrix.
-     */
-    template <typename MatrixType>
-    cr_matrix& operator=(const MatrixType& matrix);
+    cr_matrix(std::shared_ptr<CRConnectivity<IndexType, MemorySpace>> conn)
+        : cr_matrix(std::shared_ptr<const CRConnectivity<IndexType, MemorySpace>>(std::move(conn))) {}
 
 }; // class cr_matrix
 /*! \}

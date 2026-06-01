@@ -240,16 +240,22 @@ void cr_smooth_prolongator(const CRMatrix& A, const CSRMatrix& T,
 // ---- CSR → CR: extract diagonal to form CR format --------------------------
 //   Precondition: exactly one diagonal entry per row.
 //   Derived formula: cr_offsets[i] = csr_offsets[i] - i
+//
+//   The sparsity pattern is captured in a CRConnectivity (no face maps needed
+//   for algebraically-constructed matrices).  The cr_matrix is then built from
+//   that connectivity so the pattern remains accessible to callers.
 
 template <typename IndexType, typename ValueType, typename MemorySpace>
-void csr_to_cr(const cusp::csr_matrix<IndexType, ValueType, MemorySpace>& A_csr,
-                     cusp::cr_matrix<IndexType, ValueType, MemorySpace>&  A_cr)
+cusp::cr_matrix<IndexType, ValueType, MemorySpace>
+csr_to_cr(const cusp::csr_matrix<IndexType, ValueType, MemorySpace>& A_csr)
 {
     const size_t N           = A_csr.num_rows;
     const size_t nnz_total   = A_csr.num_entries;
     const size_t nnz_offdiag = nnz_total - N;
 
-    A_cr.resize(N, A_csr.num_cols, nnz_offdiag);
+    // Build the sparsity structure into a same-space connectivity (no face maps).
+    auto conn = std::make_shared<cusp::CRConnectivity<IndexType, MemorySpace>>(
+        N, A_csr.num_cols, nnz_offdiag, /*num_faces=*/0);
 
     cusp::array1d<IndexType, MemorySpace> row_indices(nnz_total);
     cusp::offsets_to_indices(A_csr.row_offsets, row_indices);
@@ -260,37 +266,41 @@ void csr_to_cr(const cusp::csr_matrix<IndexType, ValueType, MemorySpace>& A_csr,
                       is_diag.begin(),
                       ::cuda::std::equal_to<IndexType>());
 
+    // cr_offsets[i] = csr_offsets[i] - i
+    thrust::transform(A_csr.row_offsets.begin(), A_csr.row_offsets.end(),
+                      thrust::make_counting_iterator<IndexType>(0),
+                      conn->row_offsets.begin(),
+                      ::cuda::std::minus<IndexType>());
+
+    thrust::copy_if(A_csr.column_indices.begin(), A_csr.column_indices.end(),
+                    is_diag.begin(),
+                    conn->column_indices.begin(),
+                    logical_not_pred());
+
+    cusp::cr_matrix<IndexType, ValueType, MemorySpace> A_cr(conn);
+
     thrust::scatter_if(A_csr.values.begin(),      A_csr.values.end(),
                        row_indices.begin(),
                        is_diag.begin(),
                        A_cr.diagonal_values.begin());
-
-    thrust::copy_if(A_csr.column_indices.begin(), A_csr.column_indices.end(),
-                    is_diag.begin(),
-                    A_cr.column_indices.begin(),
-                    logical_not_pred());
 
     thrust::copy_if(A_csr.values.begin(), A_csr.values.end(),
                     is_diag.begin(),
                     A_cr.values.begin(),
                     logical_not_pred());
 
-    // cr_offsets[i] = csr_offsets[i] - i
-    thrust::transform(A_csr.row_offsets.begin(), A_csr.row_offsets.end(),
-                      thrust::make_counting_iterator<IndexType>(0),
-                      A_cr.row_offsets.begin(),
-                      ::cuda::std::minus<IndexType>());
+    return A_cr;
 }
 
 // ---- CR-aware Galerkin product: R * A * P → CR format ----------------------
 //   A * P = D_diag * P + A_offdiag * P  (avoids forming full A as CSR)
 
 template <typename IndexType, typename ValueType, typename MemorySpace>
-void cr_galerkin_product(
+cusp::cr_matrix<IndexType, ValueType, MemorySpace>
+cr_galerkin_product(
         const cusp::cr_matrix<IndexType, ValueType, MemorySpace>&  A,
         const cusp::csr_matrix<IndexType, ValueType, MemorySpace>& P,
-        const cusp::csr_matrix<IndexType, ValueType, MemorySpace>& R,
-              cusp::cr_matrix<IndexType, ValueType, MemorySpace>&  RAP_cr)
+        const cusp::csr_matrix<IndexType, ValueType, MemorySpace>& R)
 {
     typedef cusp::csr_matrix<IndexType, ValueType, MemorySpace> CSRMatrix;
 
@@ -311,7 +321,7 @@ void cr_galerkin_product(
     CSRMatrix RAP_csr;
     cusp::multiply(R, AP, RAP_csr);
 
-    csr_to_cr(RAP_csr, RAP_cr);
+    return csr_to_cr(RAP_csr);
 }
 
 // ---- Convert coarsest CR matrix to dense host array2d (for LU) -------------
@@ -322,26 +332,19 @@ void cr_to_dense_host(
               cusp::array2d<ValueType, cusp::host_memory>&         D)
 {
     const size_t N = A.num_rows;
-    // array2d::resize(rows,cols,pitch) — use constructor to get zero-fill
     D = cusp::array2d<ValueType, cusp::host_memory>(N, N, ValueType(0));
 
-    // Copy CR arrays to host
-    cusp::cr_matrix<IndexType, ValueType, cusp::host_memory> A_h;
-    A_h.resize(N, A.num_cols, A.num_entries);
-    thrust::copy(A.diagonal_values.begin(), A.diagonal_values.end(),
-                 A_h.diagonal_values.begin());
-    thrust::copy(A.row_offsets.begin(),     A.row_offsets.end(),
-                 A_h.row_offsets.begin());
-    thrust::copy(A.column_indices.begin(),  A.column_indices.end(),
-                 A_h.column_indices.begin());
-    thrust::copy(A.values.begin(),          A.values.end(),
-                 A_h.values.begin());
+    // Pull the four CR arrays to host (no-op copies when already host_memory).
+    cusp::array1d<ValueType, cusp::host_memory> h_diag(A.diagonal_values);
+    cusp::array1d<IndexType, cusp::host_memory> h_offsets(A.row_offsets);
+    cusp::array1d<IndexType, cusp::host_memory> h_cols(A.column_indices);
+    cusp::array1d<ValueType, cusp::host_memory> h_vals(A.values);
 
     for (size_t i = 0; i < N; i++)
     {
-        D(i, i) = A_h.diagonal_values[i];
-        for (IndexType jj = A_h.row_offsets[i]; jj < A_h.row_offsets[i+1]; jj++)
-            D(i, A_h.column_indices[jj]) = A_h.values[jj];
+        D(i, i) = h_diag[i];
+        for (IndexType jj = h_offsets[i]; jj < h_offsets[i+1]; jj++)
+            D(i, h_cols[jj]) = h_vals[jj];
     }
 }
 
@@ -376,14 +379,14 @@ void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
     levels.reserve(max_levels_count);
 
     levels.push_back(Level());
-    levels.back().A = A_fine;
+    levels.back().A = std::shared_ptr<const CRMatrix>(&A_fine, [](const CRMatrix*){});
     levels.back().rho_DinvA = 0.0;
     levels.back().B.assign(A_fine.num_rows, ValueType(1));
 
-    while (levels.back().A.num_rows > min_level_size
+    while (levels.back().A->num_rows > min_level_size
            && levels.size() < max_levels_count)
     {
-        extend_hierarchy(levels.back().A);
+        extend_hierarchy(*levels.back().A);
     }
 
     initialize_coarse_solver();
@@ -391,7 +394,7 @@ void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
     // Allocate workspace for each level
     for (size_t i = 0; i < levels.size(); i++)
     {
-        size_t N = levels[i].A.num_rows;
+        size_t N = levels[i].A->num_rows;
         levels[i].x.resize(N, ValueType(0));
         levels[i].b.resize(N, ValueType(0));
         levels[i].residual.resize(N, ValueType(0));
@@ -449,7 +452,7 @@ void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
     // Galerkin product → coarse CR matrix.
     // push_back is safe because we reserved max_levels_count.
     levels.push_back(Level());
-    cr_galerkin_product(A, P, R, levels.back().A);
+    levels.back().A = std::make_shared<CRMatrix>(cr_galerkin_product(A, P, R));
     levels.back().rho_DinvA = 0.0;  // set when this level is extended
     levels.back().B.swap(B_coarse); // propagate coarse near-nullspace
 
@@ -463,7 +466,7 @@ template <typename IndexType, typename ValueType, typename MemorySpace>
 void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
 ::initialize_coarse_solver()
 {
-    const CRMatrix& A_coarse = levels.back().A;
+    const CRMatrix& A_coarse = *levels.back().A;
     const size_t N = A_coarse.num_rows;
 
     cr_to_dense_host(A_coarse, coarse_lu);
@@ -492,7 +495,7 @@ template <typename IndexType, typename ValueType, typename MemorySpace>
 void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
 ::jacobi_sweep(Level& lev, const Vector& b, Vector& x)
 {
-    cusp::multiply(lev.A, x, lev.work);
+    cusp::multiply(*lev.A, x, lev.work);
 
     // step = omega / rho(D^{-1}A); same formula used by cusp::jacobi_smoother
     const ValueType step = ValueType(omega / lev.rho_DinvA);
@@ -501,7 +504,7 @@ void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
         thrust::make_zip_iterator(::cuda::std::make_tuple(
             b.begin(),
             lev.work.begin(),
-            lev.A.diagonal_values.begin())),
+            lev.A->diagonal_values.begin())),
         x.begin(),
         jacobi_update_functor<ValueType>(step));
 }
@@ -523,7 +526,7 @@ void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
     jacobi_sweep(lev, b, x);
 
     // residual = b - A*x
-    cusp::multiply(lev.A, x, lev.residual);
+    cusp::multiply(*lev.A, x, lev.residual);
     cusp::blas::axpby(b, lev.residual, lev.residual, ValueType(1), ValueType(-1));
 
     cusp::multiply(lev.R, lev.residual, levels[lvl+1].b);

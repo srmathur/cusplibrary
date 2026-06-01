@@ -77,7 +77,7 @@ public:
     /* \cond */
     struct Level
     {
-        CRMatrix  A;         // matrix in CR format
+        std::shared_ptr<const CRMatrix> A;  // shared ownership; finest level points into caller's matrix
         CSRMatrix P;         // prolongator  (num_rows × num_coarse)
         CSRMatrix R;         // restriction  (num_coarse × num_rows)
         Vector    B;         // near-nullspace vector (propagated across levels)
