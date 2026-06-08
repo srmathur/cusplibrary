@@ -109,6 +109,9 @@ public:
                     const temporary_array<T,System>& v) : super_t(system, v.begin(), v.end()) {}
 
     void resize(size_type new_size) {
+        // Must free the old buffer before allocating a new one;
+        // contiguous_storage::allocate() does NOT deallocate first.
+        super_t::deallocate();
         super_t::allocate(new_size);
     }
 
