@@ -38,6 +38,12 @@ namespace cusp
 namespace precond
 {
 
+/// Identifies the smoother used in CR-native SA-AMG V-cycle sweeps.
+enum class CRSmootherKind { Jacobi, GaussSeidel };
+
+/// Sweep direction for Gauss-Seidel smoothing (ignored for Jacobi).
+enum class CRGSSweep { Forward, Backward, Symmetric };
+
 /*!
  * \brief Algebraic multigrid preconditioner using CR format at every level.
  *
@@ -93,6 +99,9 @@ public:
         Vector    residual;  // residual workspace
         Vector    work;      // SpMV temp for Jacobi sweep
         double    rho_DinvA; // spectral radius of D^{-1}A at this level
+        // Gauss-Seidel coloring (empty when smoother_kind == Jacobi)
+        cusp::array1d<int, MemorySpace>           gs_ordering;
+        cusp::array1d<int, cusp::host_memory>     gs_color_offsets;
     };
     /* \endcond */
 
@@ -111,6 +120,9 @@ public:
     Vector       fine_residual;
     Vector       fine_work;
     double       fine_rho_DinvA;
+    // Gauss-Seidel coloring for the fine level (empty when smoother_kind == Jacobi)
+    cusp::array1d<int, MemorySpace>       fine_gs_ordering;
+    cusp::array1d<int, cusp::host_memory> fine_gs_color_offsets;
 
     // Host-side LU factorization of the coarsest matrix.
     cusp::array2d<ValueType, cusp::host_memory> coarse_lu;
@@ -119,11 +131,13 @@ public:
     mutable cusp::array1d<ValueType, cusp::host_memory> coarse_b_h;
     mutable cusp::array1d<ValueType, cusp::host_memory> coarse_x_h;
 
-    size_t max_levels_count;
-    size_t min_level_size;
-    double theta;            ///< strength-of-connection threshold (0 = all strong)
-    double omega;            ///< Jacobi / prolongator smoothing weight
-    bool   standard_agg;    ///< true = standard_aggregate, false = mis_aggregate (GPU default)
+    size_t        max_levels_count;
+    size_t        min_level_size;
+    double        theta;            ///< strength-of-connection threshold (0 = all strong)
+    double        omega;            ///< Jacobi / prolongator smoothing weight
+    bool          standard_agg;    ///< true = standard_aggregate, false = mis_aggregate (GPU default)
+    CRSmootherKind smoother_kind;  ///< which smoother to apply in V-cycle sweeps
+    CRGSSweep      gs_sweep;       ///< GS sweep direction (ignored for Jacobi)
     /*! \endcond */
 
     /*! \brief Construct from a CR matrix view.
@@ -141,11 +155,13 @@ public:
      *                        GPU default, faster build but more CG iterations).  Default false.
      */
     cr_smoothed_aggregation(const CRMatrixView& A,
-                             double theta        = 0.0,
-                             double omega        = 4.0/3.0,
-                             size_t max_levels   = 10,
-                             size_t min_coarse   = 500,
-                             bool   standard_agg = false);
+                             double theta          = 0.0,
+                             double omega          = 4.0/3.0,
+                             size_t max_levels     = 10,
+                             size_t min_coarse     = 500,
+                             bool   standard_agg   = false,
+                             CRSmootherKind smoother = CRSmootherKind::Jacobi,
+                             CRGSSweep gs_sweep    = CRGSSweep::Symmetric);
 
     /*! \brief Apply one V-cycle as a preconditioner: x = M^{-1} b.
      *
@@ -169,6 +185,13 @@ private:
     template <typename MatrixType>
     void jacobi_sweep_impl(const MatrixType& A, double rho_DinvA,
                             const Vector& b, Vector& x, Vector& work);
+
+    template <typename MatrixType>
+    void gauss_seidel_sweep_impl(
+        const MatrixType& A,
+        const cusp::array1d<int, MemorySpace>& ordering,
+        const cusp::array1d<int, cusp::host_memory>& color_offsets,
+        const Vector& b, Vector& x);
 
     void vcycle(size_t lvl, const Vector& b, Vector& x);
     void coarse_solve(const Vector& b, Vector& x) const;

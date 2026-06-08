@@ -212,6 +212,36 @@ public:
         }
     }
 
+    // ---- Gauss-Seidel coloring cache -----------------------------------------
+    //   The coloring depends only on the sparsity pattern, so it can be
+    //   computed once and reused across any number of solves that share this
+    //   connectivity instance.  All three accessors are const so they work on
+    //   the shared_ptr<const CRConnectivity> held by cr_matrix / cr_matrix_view.
+
+    /*! Returns true if a GS vertex coloring has been stored. */
+    bool has_gs_coloring() const { return gs_coloring_valid_; }
+
+    /*! Cache a precomputed GS coloring.  Takes ownership by move. */
+    void set_gs_coloring(cusp::array1d<int, MemorySpace>       ordering,
+                         cusp::array1d<int, cusp::host_memory>  color_offsets) const
+    {
+        gs_ordering_       = std::move(ordering);
+        gs_color_offsets_  = std::move(color_offsets);
+        gs_coloring_valid_ = true;
+    }
+
+    /*! Return the cached row ordering (sorted by color). */
+    const cusp::array1d<int, MemorySpace>& gs_ordering() const
+    {
+        return gs_ordering_;
+    }
+
+    /*! Return the cached host-side color-group offsets into gs_ordering(). */
+    const cusp::array1d<int, cusp::host_memory>& gs_color_offsets() const
+    {
+        return gs_color_offsets_;
+    }
+
     /*! Upload all four arrays to device at once (eager prefetch).
      *  For non-\c host_memory instantiations this is a no-op. */
     void prefetch_to_device() const
@@ -239,6 +269,11 @@ private:
     mutable std::unique_ptr<device_array_type> d_column_indices_;
     mutable std::unique_ptr<device_array_type> d_offdiag01_idx_;
     mutable std::unique_ptr<device_array_type> d_offdiag10_idx_;
+
+    // GS coloring cache (lazily populated by cr_smoothed_aggregation).
+    mutable bool                                  gs_coloring_valid_ = false;
+    mutable cusp::array1d<int, MemorySpace>        gs_ordering_;
+    mutable cusp::array1d<int, cusp::host_memory>  gs_color_offsets_;
 };
 
 /*! \} */

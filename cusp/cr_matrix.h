@@ -272,19 +272,19 @@ public:
     /*! View of the diagonal values. */
     diagonal_values_array_type diagonal_values;
 
+    /*! Optional back-pointer to the source connectivity.
+     *  Set when the view is constructed from a \p cr_matrix; null otherwise.
+     *  Used by consumers (e.g. \p cr_smoothed_aggregation) to cache
+     *  topology-derived data (such as GS vertex coloring) on the connectivity
+     *  object so it survives preconditioner rebuilds with the same sparsity. */
+    std::shared_ptr<const CRConnectivity<IndexType, MemorySpace>> connectivity;
+
     /*! Construct an empty \p cr_matrix_view. */
     cr_matrix_view(void) : Parent() {}
 
     /*! Construct a \p cr_matrix_view from existing arrays.
-     *
-     *  \param num_rows        Number of rows.
-     *  \param num_cols        Number of columns.
-     *  \param num_entries     Number of off-diagonal nonzero entries.
-     *  \param row_offsets     Array containing the row offsets.
-     *  \param column_indices  Array containing the off-diagonal column indices.
-     *  \param values          Array containing the off-diagonal values.
-     *  \param diagonal_values Array containing the diagonal values.
-     */
+     *  \c connectivity is left null — use the \p cr_matrix constructors below
+     *  to preserve the back-pointer when constructing from an owned matrix. */
     cr_matrix_view(size_t    num_rows,
                    size_t    num_cols,
                    size_t    num_entries,
@@ -298,37 +298,45 @@ public:
           values(values),
           diagonal_values(diagonal_values) {}
 
-    /*! Construct a \p cr_matrix_view from an existing \p cr_matrix. */
+    /*! Construct a \p cr_matrix_view from an existing \p cr_matrix.
+     *  Copies the \c connectivity pointer so topology caches are accessible. */
     cr_matrix_view(cr_matrix<IndexType,ValueType,MemorySpace,DiagValueType>& matrix)
         : Parent(matrix),
           row_offsets(matrix.row_offsets),
           column_indices(matrix.column_indices),
           values(matrix.values),
-          diagonal_values(matrix.diagonal_values) {}
+          diagonal_values(matrix.diagonal_values),
+          connectivity(matrix.connectivity) {}
 
-    /*! Construct a \p cr_matrix_view from an existing const \p cr_matrix. */
+    /*! Construct a \p cr_matrix_view from an existing const \p cr_matrix.
+     *  Copies the \c connectivity pointer so topology caches are accessible. */
     cr_matrix_view(const cr_matrix<IndexType,ValueType,MemorySpace,DiagValueType>& matrix)
         : Parent(matrix),
           row_offsets(matrix.row_offsets),
           column_indices(matrix.column_indices),
           values(matrix.values),
-          diagonal_values(matrix.diagonal_values) {}
+          diagonal_values(matrix.diagonal_values),
+          connectivity(matrix.connectivity) {}
 
-    /*! Construct a \p cr_matrix_view from an existing \p cr_matrix_view. */
+    /*! Construct a \p cr_matrix_view from an existing \p cr_matrix_view.
+     *  Propagates the \c connectivity pointer if set. */
     cr_matrix_view(cr_matrix_view& matrix)
         : Parent(matrix),
           row_offsets(matrix.row_offsets),
           column_indices(matrix.column_indices),
           values(matrix.values),
-          diagonal_values(matrix.diagonal_values) {}
+          diagonal_values(matrix.diagonal_values),
+          connectivity(matrix.connectivity) {}
 
-    /*! Construct a \p cr_matrix_view from an existing const \p cr_matrix_view. */
+    /*! Construct a \p cr_matrix_view from an existing const \p cr_matrix_view.
+     *  Propagates the \c connectivity pointer if set. */
     cr_matrix_view(const cr_matrix_view& matrix)
         : Parent(matrix),
           row_offsets(matrix.row_offsets),
           column_indices(matrix.column_indices),
           values(matrix.values),
-          diagonal_values(matrix.diagonal_values) {}
+          diagonal_values(matrix.diagonal_values),
+          connectivity(matrix.connectivity) {}
 
     /*! Resize matrix dimensions and underlying storage.
      *
@@ -399,38 +407,45 @@ make_cr_matrix_view(
 
 /**
  *  Construct a \p cr_matrix_view from an existing \p cr_matrix.
+ *  The \c connectivity pointer is propagated so topology caches survive.
  */
 template <typename IndexType, typename ValueType, class MemorySpace, typename DiagValueType>
 typename cr_matrix<IndexType,ValueType,MemorySpace,DiagValueType>::view
 make_cr_matrix_view(cr_matrix<IndexType,ValueType,MemorySpace,DiagValueType>& m)
 {
-    return make_cr_matrix_view
-           (m.num_rows, m.num_cols, m.num_entries,
-            make_array1d_view(m.row_offsets),
-            make_array1d_view(m.column_indices),
-            make_array1d_view(m.values),
-            make_array1d_view(m.diagonal_values));
+    typename cr_matrix<IndexType,ValueType,MemorySpace,DiagValueType>::view v(
+        m.num_rows, m.num_cols, m.num_entries,
+        make_array1d_view(m.row_offsets),
+        make_array1d_view(m.column_indices),
+        make_array1d_view(m.values),
+        make_array1d_view(m.diagonal_values));
+    v.connectivity = m.connectivity;
+    return v;
 }
 
 /**
  *  Construct a const \p cr_matrix_view from an existing const \p cr_matrix.
+ *  The \c connectivity pointer is propagated so topology caches survive.
  */
 template <typename IndexType, typename ValueType, class MemorySpace, typename DiagValueType>
 typename cr_matrix<IndexType,ValueType,MemorySpace,DiagValueType>::const_view
 make_cr_matrix_view(const cr_matrix<IndexType,ValueType,MemorySpace,DiagValueType>& m)
 {
-    return make_cr_matrix_view
-           (m.num_rows, m.num_cols, m.num_entries,
-            make_array1d_view(m.row_offsets),
-            make_array1d_view(m.column_indices),
-            make_array1d_view(m.values),
-            make_array1d_view(m.diagonal_values));
+    typename cr_matrix<IndexType,ValueType,MemorySpace,DiagValueType>::const_view v(
+        m.num_rows, m.num_cols, m.num_entries,
+        make_array1d_view(m.row_offsets),
+        make_array1d_view(m.column_indices),
+        make_array1d_view(m.values),
+        make_array1d_view(m.diagonal_values));
+    v.connectivity = m.connectivity;
+    return v;
 }
 
 /**
  *  Construct a const \p cr_matrix_view from an existing \p cr_matrix,
  *  regardless of whether the source is const or not.  This is the
  *  preferred way to pass a \p cr_matrix to a read-only consumer.
+ *  The \c connectivity pointer is propagated so topology caches survive.
  */
 template <typename IndexType, typename ValueType, class MemorySpace, typename DiagValueType>
 typename cr_matrix<IndexType,ValueType,MemorySpace,DiagValueType>::const_view

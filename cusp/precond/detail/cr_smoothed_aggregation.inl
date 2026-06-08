@@ -22,6 +22,7 @@
 #include <cusp/elementwise.h>
 #include <cusp/format_utils.h>
 #include <cusp/multiply.h>
+#include <cusp/graph/vertex_coloring.h>
 
 #include <cusp/detail/lu.h>
 
@@ -31,11 +32,18 @@
 
 #include <thrust/copy.h>
 #include <thrust/count.h>
+#include <thrust/for_each.h>
 #include <thrust/functional.h>
+#include <thrust/iterator/constant_iterator.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/discard_iterator.h>
 #include <thrust/iterator/permutation_iterator.h>
 #include <thrust/iterator/zip_iterator.h>
+#include <thrust/reduce.h>
+#include <thrust/scan.h>
 #include <thrust/scatter.h>
+#include <thrust/sequence.h>
+#include <thrust/sort.h>
 #include <thrust/transform.h>
 
 namespace cusp
@@ -353,6 +361,59 @@ void cr_to_dense_host(
     }
 }
 
+// ---- CR-native Gauss-Seidel per-row update functor --------------------------
+//   Updates x[row] = (b[row] - sum_{j in offdiag(row)} A[row,j]*x[j]) / diag[row].
+//   Diagonal is taken from a separate array (CR format), not from A.values.
+//   Safe to execute in parallel for all rows in the same vertex-coloring group.
+
+template <typename IndexType, typename ValueType>
+struct gs_cr_update_functor {
+    const IndexType* Ap;    // off-diagonal row offsets
+    const IndexType* Aj;    // off-diagonal column indices
+    const ValueType* Av;    // off-diagonal values
+    const ValueType* diag;  // diagonal_values (separate from Av)
+          ValueType* x;
+    const ValueType* b;
+
+    __host__ __device__
+    void operator()(IndexType row) const {
+        ValueType rsum = 0;
+        for (IndexType jj = Ap[row]; jj < Ap[row + 1]; jj++)
+            rsum += Av[jj] * x[Aj[jj]];
+        x[row] = (b[row] - rsum) / diag[row];
+    }
+};
+
+// ---- Compute GS vertex-coloring data for a CR matrix or view ----------------
+//   Builds ordering[] (rows sorted by color) and color_offsets[] (host-side
+//   prefix sums into ordering).  Mirrors cusp::relaxation::gauss_seidel ctor.
+
+template <typename CRMatrixOrView, typename IntDevVector, typename IntHostVector>
+void compute_gs_coloring(const CRMatrixOrView& A,
+                         IntDevVector& ordering,
+                         IntHostVector& color_offsets)
+{
+    typedef typename CRMatrixOrView::memory_space MemorySpace;
+
+    // Use the off-diagonal CSR view — vertex coloring only needs adjacency.
+    auto offdiag = make_offdiag_view(A);
+
+    cusp::array1d<int, MemorySpace> colors(A.num_rows);
+    int max_colors = (int)cusp::graph::vertex_coloring(offdiag, colors);
+
+    ordering.resize(A.num_rows);
+    thrust::sequence(ordering.begin(), ordering.end());
+    thrust::sort_by_key(colors.begin(), colors.end(), ordering.begin());
+
+    cusp::array1d<int, MemorySpace> temp(max_colors + 1);
+    thrust::reduce_by_key(colors.begin(), colors.end(),
+                          thrust::constant_iterator<int>(1),
+                          thrust::make_discard_iterator(),
+                          temp.begin());
+    thrust::exclusive_scan(temp.begin(), temp.end(), temp.begin(), 0);
+    color_offsets = temp;   // device→host copy when MemorySpace = device_memory
+}
+
 } // anonymous namespace
 
 // ============================================================================
@@ -364,7 +425,9 @@ cr_smoothed_aggregation<MatrixView>
 ::cr_smoothed_aggregation(const CRMatrixView& A,
                            double theta_, double omega_,
                            size_t max_levels_, size_t min_coarse_,
-                           bool standard_agg_)
+                           bool standard_agg_,
+                           CRSmootherKind smoother_,
+                           CRGSSweep gs_sweep_)
     : cusp::linear_operator<ValueType, MemorySpace>(A.num_rows, A.num_cols),
       fine_view(A),
       fine_rho_DinvA(0.0),
@@ -372,7 +435,9 @@ cr_smoothed_aggregation<MatrixView>
       min_level_size(min_coarse_),
       theta(theta_),
       omega(omega_),
-      standard_agg(standard_agg_)
+      standard_agg(standard_agg_),
+      smoother_kind(smoother_),
+      gs_sweep(gs_sweep_)
 {
     build_hierarchy(A);
 }
@@ -397,6 +462,28 @@ void cr_smoothed_aggregation<MatrixView>
     {
         Level& parent = levels.back();
         extend_hierarchy_from(*parent.A, parent.B, parent.P, parent.R, parent.rho_DinvA);
+    }
+
+    // GS: compute vertex colorings for every level that gets smoothed.
+    if (smoother_kind == CRSmootherKind::GaussSeidel)
+    {
+        // Fine level: reuse a cached coloring when the connectivity object
+        // persists across solver rebuilds (same sparsity, new values).
+        auto conn = A_fine.connectivity;
+        if (conn && conn->has_gs_coloring())
+        {
+            fine_gs_ordering      = conn->gs_ordering();
+            fine_gs_color_offsets = conn->gs_color_offsets();
+        }
+        else
+        {
+            compute_gs_coloring(A_fine, fine_gs_ordering, fine_gs_color_offsets);
+            if (conn)
+                conn->set_gs_coloring(fine_gs_ordering, fine_gs_color_offsets);
+        }
+        // Coarse levels: topology changes with each rebuild, so no caching.
+        for (Level& lev : levels)
+            compute_gs_coloring(*lev.A, lev.gs_ordering, lev.gs_color_offsets);
     }
 
     initialize_coarse_solver();
@@ -529,6 +616,48 @@ void cr_smoothed_aggregation<MatrixView>
         jacobi_update_functor<ValueType>(step));
 }
 
+// ---- gauss_seidel_sweep_impl -----------------------------------------------
+//   One GS sweep (forward, backward, or symmetric) over a CR matrix.
+//   Rows within each color group are updated in parallel via thrust::for_each;
+//   color groups are processed sequentially to respect GS dependencies.
+
+template <typename MatrixView>
+template <typename MatrixType>
+void cr_smoothed_aggregation<MatrixView>
+::gauss_seidel_sweep_impl(
+    const MatrixType& A,
+    const cusp::array1d<int, MemorySpace>& ordering,
+    const cusp::array1d<int, cusp::host_memory>& color_offsets,
+    const Vector& b, Vector& x)
+{
+    using Func = gs_cr_update_functor<IndexType, ValueType>;
+    Func f {
+        thrust::raw_pointer_cast(&A.row_offsets[0]),
+        thrust::raw_pointer_cast(&A.column_indices[0]),
+        thrust::raw_pointer_cast(&A.values[0]),
+        thrust::raw_pointer_cast(&A.diagonal_values[0]),
+        thrust::raw_pointer_cast(&x[0]),
+        thrust::raw_pointer_cast(&b[0])
+    };
+
+    const int ncolors = (int)color_offsets.size() - 1;
+
+    if (gs_sweep == CRGSSweep::Forward || gs_sweep == CRGSSweep::Symmetric)
+    {
+        for (int c = 0; c < ncolors; ++c)
+            thrust::for_each(ordering.begin() + color_offsets[c],
+                             ordering.begin() + color_offsets[c + 1],
+                             f);
+    }
+    if (gs_sweep == CRGSSweep::Backward || gs_sweep == CRGSSweep::Symmetric)
+    {
+        for (int c = ncolors - 1; c >= 0; --c)
+            thrust::for_each(ordering.begin() + color_offsets[c],
+                             ordering.begin() + color_offsets[c + 1],
+                             f);
+    }
+}
+
 // ---- V-cycle ---------------------------------------------------------------
 //   lvl == 0           → fine level (uses fine_view and fine_* workspaces)
 //   0 < lvl < levels.size() → coarse level levels[lvl-1]
@@ -544,10 +673,20 @@ void cr_smoothed_aggregation<MatrixView>
         return;
     }
 
+    // Helper lambdas to dispatch pre/post-smooth to the active smoother.
+#define CRSA_PRESMOOTH(A_, rho_, b_, x_, work_, ord_, coff_)          \
+    do {                                                               \
+        if (smoother_kind == CRSmootherKind::Jacobi)                  \
+            jacobi_sweep_impl((A_), (rho_), (b_), (x_), (work_));    \
+        else                                                           \
+            gauss_seidel_sweep_impl((A_), (ord_), (coff_), (b_), (x_)); \
+    } while (0)
+
     if (lvl == 0)
     {
         // Fine level: use fine_view and fine workspaces; no data copied.
-        jacobi_sweep_impl(fine_view, fine_rho_DinvA, b, x, fine_work);
+        CRSA_PRESMOOTH(fine_view, fine_rho_DinvA, b, x, fine_work,
+                       fine_gs_ordering, fine_gs_color_offsets);
 
         cusp::multiply(fine_view, x, fine_residual);
         cusp::blas::axpby(b, fine_residual, fine_residual, ValueType(1), ValueType(-1));
@@ -559,13 +698,15 @@ void cr_smoothed_aggregation<MatrixView>
         cusp::multiply(fine_P, levels[0].x, fine_residual);
         cusp::blas::axpy(fine_residual, x, ValueType(1));
 
-        jacobi_sweep_impl(fine_view, fine_rho_DinvA, b, x, fine_work);
+        CRSA_PRESMOOTH(fine_view, fine_rho_DinvA, b, x, fine_work,
+                       fine_gs_ordering, fine_gs_color_offsets);
     }
     else
     {
         Level& lev = levels[lvl - 1];
 
-        jacobi_sweep_impl(*lev.A, lev.rho_DinvA, b, x, lev.work);
+        CRSA_PRESMOOTH(*lev.A, lev.rho_DinvA, b, x, lev.work,
+                       lev.gs_ordering, lev.gs_color_offsets);
 
         cusp::multiply(*lev.A, x, lev.residual);
         cusp::blas::axpby(b, lev.residual, lev.residual, ValueType(1), ValueType(-1));
@@ -577,8 +718,11 @@ void cr_smoothed_aggregation<MatrixView>
         cusp::multiply(lev.P, levels[lvl].x, lev.residual);
         cusp::blas::axpy(lev.residual, x, ValueType(1));
 
-        jacobi_sweep_impl(*lev.A, lev.rho_DinvA, b, x, lev.work);
+        CRSA_PRESMOOTH(*lev.A, lev.rho_DinvA, b, x, lev.work,
+                       lev.gs_ordering, lev.gs_color_offsets);
     }
+
+#undef CRSA_PRESMOOTH
 }
 
 // ---- operator() ------------------------------------------------------------
