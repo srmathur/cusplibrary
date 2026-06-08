@@ -501,12 +501,12 @@ int main(int argc, char* argv[])
     printf("[CR-SA preconditioner build  (agg=%s)]\n",
            use_standard_agg ? "standard" : "mis");
     cpu.tic();
-    cusp::precond::cr_smoothed_aggregation<int, double, cusp::device_memory>
-        M(d_cr, 0.0, 4.0/3.0, 10, 500, use_standard_agg);
+    cusp::precond::cr_smoothed_aggregation
+        M(cusp::make_cr_const_view(d_cr), 0.0, 4.0/3.0, 10, 500, use_standard_agg);
     cudaDeviceSynchronize();
     double t_sa_ms = cpu.toc();
     printf("  Time:   %.1f ms  (wall clock, includes GPU work)\n", t_sa_ms);
-    printf("  Levels: %zu\n\n", M.levels.size());
+    printf("  Levels: %zu\n\n", M.levels.size() + 1);
 
     // ---- CG solve — uses d_cr directly via cusp::multiply(cr_format) ----
     const double cell_vol = hx * hy;
@@ -551,11 +551,16 @@ int main(int argc, char* argv[])
             sym_err = std::max(sym_err,
                 std::abs(h_x[j*NX + i] - h_x[j*NX + (NX-1-i)]));
 
+      
     printf("[Solution check]\n");
     printf("  Peak value: %.6f  (expected ~0.0737 for -∇²u=1 on unit square)\n", x_max);
     printf("  X-symmetry error: %e  (%s)\n\n",
            sym_err, sym_err < 1e-8 ? "PASS" : "FAIL");
 
+    printf("solution[0:10] ");
+    for (int i=0; i<10; i++) printf("%e ",h_x[i]/cell_vol);
+    printf("\n");
+    
     // ---- Summary ----
     double t_total_ms = t_sparsity_ms + t_h2d_cr + t_h2d_faces
                       + t_total_min + t_sa_ms + t_cg_ms;

@@ -96,7 +96,7 @@ struct scale_lambda_over_diag
     ValueType operator()(ValueType v, ValueType d) const { return v * lambda / d; }
 };
 
-// ---- make an off-diagonal CSR view of a CR matrix --------------------------
+// ---- make an off-diagonal CSR view of a CR matrix or view ------------------
 
 template <typename CRMatrix>
 auto make_offdiag_view(const CRMatrix& A)
@@ -149,7 +149,7 @@ void cr_strength(const CRMatrix& A, COOMatrix& S, double theta)
                     S.values.begin(),         ::cuda::std::identity{});
 }
 
-// ---- spectral radius of D^{-1}A for a CR matrix (power iteration) ----------
+// ---- spectral radius of D^{-1}A for a CR matrix or view (power iteration) --
 
 template <typename CRMatrix>
 double cr_estimate_rho_DinvA(const CRMatrix& A)
@@ -294,11 +294,13 @@ csr_to_cr(const cusp::csr_matrix<IndexType, ValueType, MemorySpace>& A_csr)
 
 // ---- CR-aware Galerkin product: R * A * P → CR format ----------------------
 //   A * P = D_diag * P + A_offdiag * P  (avoids forming full A as CSR)
+//   MatrixType may be cr_matrix or cr_matrix_view.
 
-template <typename IndexType, typename ValueType, typename MemorySpace>
+template <typename MatrixType,
+          typename IndexType, typename ValueType, typename MemorySpace>
 cusp::cr_matrix<IndexType, ValueType, MemorySpace>
 cr_galerkin_product(
-        const cusp::cr_matrix<IndexType, ValueType, MemorySpace>&  A,
+        const MatrixType&                                           A,
         const cusp::csr_matrix<IndexType, ValueType, MemorySpace>& P,
         const cusp::csr_matrix<IndexType, ValueType, MemorySpace>& R)
 {
@@ -324,13 +326,16 @@ cr_galerkin_product(
     return csr_to_cr(RAP_csr);
 }
 
-// ---- Convert coarsest CR matrix to dense host array2d (for LU) -------------
+// ---- Convert coarsest CR matrix or view to dense host array2d (for LU) -----
 
-template <typename IndexType, typename ValueType, typename MemorySpace>
+template <typename MatrixType>
 void cr_to_dense_host(
-        const cusp::cr_matrix<IndexType, ValueType, MemorySpace>& A,
-              cusp::array2d<ValueType, cusp::host_memory>&         D)
+        const MatrixType& A,
+        cusp::array2d<typename MatrixType::value_type, cusp::host_memory>& D)
 {
+    typedef typename MatrixType::index_type IndexType;
+    typedef typename MatrixType::value_type ValueType;
+
     const size_t N = A.num_rows;
     D = cusp::array2d<ValueType, cusp::host_memory>(N, N, ValueType(0));
 
@@ -354,13 +359,15 @@ void cr_to_dense_host(
 // cr_smoothed_aggregation — method implementations
 // ============================================================================
 
-template <typename IndexType, typename ValueType, typename MemorySpace>
-cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
-::cr_smoothed_aggregation(const CRMatrix& A,
+template <typename MatrixView>
+cr_smoothed_aggregation<MatrixView>
+::cr_smoothed_aggregation(const CRMatrixView& A,
                            double theta_, double omega_,
                            size_t max_levels_, size_t min_coarse_,
                            bool standard_agg_)
     : cusp::linear_operator<ValueType, MemorySpace>(A.num_rows, A.num_cols),
+      fine_view(A),
+      fine_rho_DinvA(0.0),
       max_levels_count(max_levels_),
       min_level_size(min_coarse_),
       theta(theta_),
@@ -372,57 +379,66 @@ cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
 
 // ---- build_hierarchy -------------------------------------------------------
 
-template <typename IndexType, typename ValueType, typename MemorySpace>
-void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
-::build_hierarchy(const CRMatrix& A_fine)
+template <typename MatrixView>
+void cr_smoothed_aggregation<MatrixView>
+::build_hierarchy(const CRMatrixView& A_fine)
 {
     levels.reserve(max_levels_count);
+    fine_B.assign(A_fine.num_rows, ValueType(1));
 
-    levels.push_back(Level());
-    levels.back().A = std::shared_ptr<const CRMatrix>(&A_fine, [](const CRMatrix*){});
-    levels.back().rho_DinvA = 0.0;
-    levels.back().B.assign(A_fine.num_rows, ValueType(1));
+    // First extension: from the fine-level view (no copy of fine data).
+    if (A_fine.num_rows > min_level_size && levels.size() < max_levels_count)
+        extend_hierarchy_from(A_fine, fine_B, fine_P, fine_R, fine_rho_DinvA);
 
-    while (levels.back().A->num_rows > min_level_size
+    // Subsequent extensions: from owned coarse matrices.
+    while (!levels.empty()
+           && levels.back().A->num_rows > min_level_size
            && levels.size() < max_levels_count)
     {
-        extend_hierarchy(*levels.back().A);
+        Level& parent = levels.back();
+        extend_hierarchy_from(*parent.A, parent.B, parent.P, parent.R, parent.rho_DinvA);
     }
 
     initialize_coarse_solver();
 
-    // Allocate workspace for each level
-    for (size_t i = 0; i < levels.size(); i++)
+    // Allocate fine-level workspaces.
+    const size_t N_fine = A_fine.num_rows;
+    fine_x.resize(N_fine, ValueType(0));
+    fine_b.resize(N_fine, ValueType(0));
+    fine_residual.resize(N_fine, ValueType(0));
+    fine_work.resize(N_fine, ValueType(0));
+
+    // Allocate coarse-level workspaces.
+    for (Level& lev : levels)
     {
-        size_t N = levels[i].A->num_rows;
-        levels[i].x.resize(N, ValueType(0));
-        levels[i].b.resize(N, ValueType(0));
-        levels[i].residual.resize(N, ValueType(0));
-        levels[i].work.resize(N, ValueType(0));
+        const size_t N = lev.A->num_rows;
+        lev.x.resize(N, ValueType(0));
+        lev.b.resize(N, ValueType(0));
+        lev.residual.resize(N, ValueType(0));
+        lev.work.resize(N, ValueType(0));
     }
 }
 
-// ---- extend_hierarchy ------------------------------------------------------
+// ---- extend_hierarchy_from -------------------------------------------------
+//   Works with any MatrixType that has the cr_matrix interface (both cr_matrix
+//   and cr_matrix_view qualify).
 
-template <typename IndexType, typename ValueType, typename MemorySpace>
-void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
-::extend_hierarchy(const CRMatrix& A)
+template <typename MatrixView>
+template <typename MatrixType>
+void cr_smoothed_aggregation<MatrixView>
+::extend_hierarchy_from(const MatrixType& A, Vector& B_parent,
+                         CSRMatrix& P_parent, CSRMatrix& R_parent,
+                         double& rho_parent)
 {
     using cusp::precond::aggregation::standard_aggregate;
     using cusp::precond::aggregation::mis_aggregate;
     using cusp::precond::aggregation::fit_candidates;
     using cusp::precond::aggregation::form_restriction;
 
-    // parent_lvl must be captured before any push_back
-    const size_t parent_lvl = levels.size() - 1;
-
-    // Strength of connection (off-diagonal COO of strong entries)
+    // Strength of connection (off-diagonal COO of strong entries).
     cusp::coo_matrix<IndexType, ValueType, MemorySpace> S;
     cr_strength(A, S, theta);
 
-    // standard_aggregate produces more regular clusters (better convergence,
-    // slower build); mis_aggregate is the GPU default (more parallel, faster
-    // build but more CG iterations).  Controlled by the standard_agg flag.
     IndexVector aggregates(A.num_rows, IndexType(0));
     IndexVector roots(A.num_rows);
     if (standard_agg)
@@ -431,56 +447,58 @@ void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
         mis_aggregate(S, aggregates, roots);
 
     // Tentative prolongator + coarse near-nullspace.
-    // levels[parent_lvl].B is the near-nullspace at this level (ones at level 0,
-    // B_coarse propagated from fit_candidates on all subsequent levels).
     CSRMatrix T;
     Vector B_coarse;
-    fit_candidates(aggregates, levels[parent_lvl].B, T, B_coarse);
+    fit_candidates(aggregates, B_parent, T, B_coarse);
 
-    // Spectral radius of D^{-1}A
-    double rho = cr_estimate_rho_DinvA(A);
-    levels[parent_lvl].rho_DinvA = rho;
+    // Spectral radius of D^{-1}A.
+    rho_parent = cr_estimate_rho_DinvA(A);
 
-    // Smoothed prolongator
-    CSRMatrix P;
-    cr_smooth_prolongator(A, T, P, rho, omega);
+    // Smoothed prolongator.
+    cr_smooth_prolongator(A, T, P_parent, rho_parent, omega);
 
-    // Restriction R = P^T
-    CSRMatrix R;
-    form_restriction(P, R);
+    // Restriction R = P^T.
+    form_restriction(P_parent, R_parent);
 
-    // Galerkin product → coarse CR matrix.
-    // push_back is safe because we reserved max_levels_count.
+    // Galerkin product → new coarse level.
+    // push_back is safe: levels was reserved to max_levels_count.
     levels.push_back(Level());
-    levels.back().A = std::make_shared<CRMatrix>(cr_galerkin_product(A, P, R));
-    levels.back().rho_DinvA = 0.0;  // set when this level is extended
-    levels.back().B.swap(B_coarse); // propagate coarse near-nullspace
-
-    levels[parent_lvl].P.swap(P);
-    levels[parent_lvl].R.swap(R);
+    levels.back().A = std::make_shared<CRMatrix>(
+        cr_galerkin_product(A, P_parent, R_parent));
+    levels.back().rho_DinvA = 0.0;
+    levels.back().B.swap(B_coarse);
 }
 
 // ---- initialize_coarse_solver ----------------------------------------------
 
-template <typename IndexType, typename ValueType, typename MemorySpace>
-void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
+template <typename MatrixView>
+void cr_smoothed_aggregation<MatrixView>
 ::initialize_coarse_solver()
 {
-    const CRMatrix& A_coarse = *levels.back().A;
-    const size_t N = A_coarse.num_rows;
+    size_t N;
+    if (levels.empty())
+    {
+        // Fine level is small enough to solve directly.
+        N = fine_view.num_rows;
+        cr_to_dense_host(fine_view, coarse_lu);
+    }
+    else
+    {
+        const CRMatrix& A_coarse = *levels.back().A;
+        N = A_coarse.num_rows;
+        cr_to_dense_host(A_coarse, coarse_lu);
+    }
 
-    cr_to_dense_host(A_coarse, coarse_lu);
     coarse_pivot.resize(N);
     cusp::detail::lu_factor(coarse_lu, coarse_pivot);
-
     coarse_b_h.resize(N);
     coarse_x_h.resize(N);
 }
 
 // ---- coarse_solve ----------------------------------------------------------
 
-template <typename IndexType, typename ValueType, typename MemorySpace>
-void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
+template <typename MatrixView>
+void cr_smoothed_aggregation<MatrixView>
 ::coarse_solve(const Vector& b, Vector& x) const
 {
     cusp::copy(b, coarse_b_h);
@@ -488,63 +506,86 @@ void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
     cusp::copy(coarse_x_h, x);
 }
 
-// ---- jacobi_sweep ----------------------------------------------------------
-//   x += ω · D^{-1} · (b − A·x)
+// ---- jacobi_sweep_impl -----------------------------------------------------
+//   x += ω/ρ · D^{-1} · (b − A·x)
+//   MatrixType may be cr_matrix or cr_matrix_view.
 
-template <typename IndexType, typename ValueType, typename MemorySpace>
-void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
-::jacobi_sweep(Level& lev, const Vector& b, Vector& x)
+template <typename MatrixView>
+template <typename MatrixType>
+void cr_smoothed_aggregation<MatrixView>
+::jacobi_sweep_impl(const MatrixType& A, double rho_DinvA,
+                     const Vector& b, Vector& x, Vector& work)
 {
-    cusp::multiply(*lev.A, x, lev.work);
+    cusp::multiply(A, x, work);
 
-    // step = omega / rho(D^{-1}A); same formula used by cusp::jacobi_smoother
-    const ValueType step = ValueType(omega / lev.rho_DinvA);
+    const ValueType step = ValueType(omega / rho_DinvA);
     thrust::transform(
         x.begin(), x.end(),
         thrust::make_zip_iterator(::cuda::std::make_tuple(
             b.begin(),
-            lev.work.begin(),
-            lev.A->diagonal_values.begin())),
+            work.begin(),
+            A.diagonal_values.begin())),
         x.begin(),
         jacobi_update_functor<ValueType>(step));
 }
 
 // ---- V-cycle ---------------------------------------------------------------
+//   lvl == 0           → fine level (uses fine_view and fine_* workspaces)
+//   0 < lvl < levels.size() → coarse level levels[lvl-1]
+//   lvl == levels.size()    → coarsest: direct solve
 
-template <typename IndexType, typename ValueType, typename MemorySpace>
-void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
+template <typename MatrixView>
+void cr_smoothed_aggregation<MatrixView>
 ::vcycle(size_t lvl, const Vector& b, Vector& x)
 {
-    if (lvl + 1 == levels.size())
+    if (lvl == levels.size())
     {
         coarse_solve(b, x);
         return;
     }
 
-    Level& lev = levels[lvl];
+    if (lvl == 0)
+    {
+        // Fine level: use fine_view and fine workspaces; no data copied.
+        jacobi_sweep_impl(fine_view, fine_rho_DinvA, b, x, fine_work);
 
-    jacobi_sweep(lev, b, x);
+        cusp::multiply(fine_view, x, fine_residual);
+        cusp::blas::axpby(b, fine_residual, fine_residual, ValueType(1), ValueType(-1));
 
-    // residual = b - A*x
-    cusp::multiply(*lev.A, x, lev.residual);
-    cusp::blas::axpby(b, lev.residual, lev.residual, ValueType(1), ValueType(-1));
+        cusp::multiply(fine_R, fine_residual, levels[0].b);
+        cusp::blas::fill(levels[0].x, ValueType(0));
+        vcycle(1, levels[0].b, levels[0].x);
 
-    cusp::multiply(lev.R, lev.residual, levels[lvl+1].b);
+        cusp::multiply(fine_P, levels[0].x, fine_residual);
+        cusp::blas::axpy(fine_residual, x, ValueType(1));
 
-    cusp::blas::fill(levels[lvl+1].x, ValueType(0));
-    vcycle(lvl + 1, levels[lvl+1].b, levels[lvl+1].x);
+        jacobi_sweep_impl(fine_view, fine_rho_DinvA, b, x, fine_work);
+    }
+    else
+    {
+        Level& lev = levels[lvl - 1];
 
-    cusp::multiply(lev.P, levels[lvl+1].x, lev.residual);
-    cusp::blas::axpy(lev.residual, x, ValueType(1));
+        jacobi_sweep_impl(*lev.A, lev.rho_DinvA, b, x, lev.work);
 
-    jacobi_sweep(lev, b, x);
+        cusp::multiply(*lev.A, x, lev.residual);
+        cusp::blas::axpby(b, lev.residual, lev.residual, ValueType(1), ValueType(-1));
+
+        cusp::multiply(lev.R, lev.residual, levels[lvl].b);
+        cusp::blas::fill(levels[lvl].x, ValueType(0));
+        vcycle(lvl + 1, levels[lvl].b, levels[lvl].x);
+
+        cusp::multiply(lev.P, levels[lvl].x, lev.residual);
+        cusp::blas::axpy(lev.residual, x, ValueType(1));
+
+        jacobi_sweep_impl(*lev.A, lev.rho_DinvA, b, x, lev.work);
+    }
 }
 
 // ---- operator() ------------------------------------------------------------
 
-template <typename IndexType, typename ValueType, typename MemorySpace>
+template <typename MatrixView>
 template <typename Array1, typename Array2>
-void cr_smoothed_aggregation<IndexType, ValueType, MemorySpace>
+void cr_smoothed_aggregation<MatrixView>
 ::operator()(const Array1& b, Array2& x)
 {
     cusp::blas::fill(x, ValueType(0));

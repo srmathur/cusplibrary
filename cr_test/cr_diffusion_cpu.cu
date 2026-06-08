@@ -112,17 +112,17 @@ HostCR build_2d_cr_host(int NX, int NY,
             od10[f] = find_col(j*NX+(i+1), j*NX + i);
         }
 
-    HostCR A;
-    A.resize(nCells, nCells, nnz_offdiag);
-    thrust::copy(row_off.begin(), row_off.end(), A.row_offsets.begin());
-    thrust::copy(col_idx.begin(), col_idx.end(), A.column_indices.begin());
-    thrust::fill(A.values.begin(),          A.values.end(),          0.0);
-    thrust::fill(A.diagonal_values.begin(), A.diagonal_values.end(), 0.0);
+    // Build a host connectivity (face maps not needed here — od01/od10 are
+    // returned as plain vectors and used directly by assemble_cpu).
+    auto conn = std::make_shared<cusp::CRConnectivity<int, cusp::host_memory>>(
+        nCells, nCells, nnz_offdiag, /*num_faces=*/0);
+    thrust::copy(row_off.begin(), row_off.end(), conn->row_offsets.begin());
+    thrust::copy(col_idx.begin(), col_idx.end(), conn->column_indices.begin());
 
     od01_out           = std::move(od01);
     od10_out           = std::move(od10);
     nInteriorFaces_out = nInterior;
-    return A;
+    return HostCR(conn);
 }
 
 // ============================================================
@@ -264,10 +264,11 @@ int main(int argc, char* argv[])
     // ---- CR-SA preconditioner ----
     printf("[CR-SA preconditioner build]\n");
     t.tic();
-    cusp::precond::cr_smoothed_aggregation<int, double, cusp::host_memory> M(A);
+    cusp::precond::cr_smoothed_aggregation
+        M(cusp::make_cr_const_view(A));
     double t_sa = t.toc();
     printf("  Time:   %.1f ms\n", t_sa);
-    printf("  Levels: %zu\n\n", M.levels.size());
+    printf("  Levels: %zu\n\n", M.levels.size() + 1);
 
     // ---- CG solve ----
     const double cell_vol = hx * hy;

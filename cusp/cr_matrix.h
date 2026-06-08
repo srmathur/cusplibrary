@@ -426,6 +426,18 @@ make_cr_matrix_view(const cr_matrix<IndexType,ValueType,MemorySpace,DiagValueTyp
             make_array1d_view(m.values),
             make_array1d_view(m.diagonal_values));
 }
+
+/**
+ *  Construct a const \p cr_matrix_view from an existing \p cr_matrix,
+ *  regardless of whether the source is const or not.  This is the
+ *  preferred way to pass a \p cr_matrix to a read-only consumer.
+ */
+template <typename IndexType, typename ValueType, class MemorySpace, typename DiagValueType>
+typename cr_matrix<IndexType,ValueType,MemorySpace,DiagValueType>::const_view
+make_cr_const_view(const cr_matrix<IndexType,ValueType,MemorySpace,DiagValueType>& m)
+{
+    return make_cr_matrix_view(m);
+}
 /*! \}
  */
 

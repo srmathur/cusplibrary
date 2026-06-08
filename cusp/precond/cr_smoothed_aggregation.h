@@ -41,9 +41,9 @@ namespace precond
 /*!
  * \brief Algebraic multigrid preconditioner using CR format at every level.
  *
- * \tparam IndexType  integer index type (e.g. int)
- * \tparam ValueType  floating-point value type (e.g. double)
- * \tparam MemorySpace cusp::host_memory or cusp::device_memory
+ * \tparam MatrixView  A \p cr_matrix_view (or compatible) type for the fine
+ *                     level matrix.  \c IndexType, \c ValueType and
+ *                     \c MemorySpace are inferred from this type.
  *
  * \par Overview
  * Smoothed-aggregation AMG where the fine matrix (and all coarse Galerkin
@@ -60,16 +60,23 @@ namespace precond
  * \code
  *   cusp::cr_matrix<int,double,cusp::device_memory> A;
  *   // ... fill A ...
- *   cusp::precond::cr_smoothed_aggregation<int,double,cusp::device_memory> M(A);
+ *   cusp::precond::cr_smoothed_aggregation M(cusp::make_cr_const_view(A));
  *   cusp::krylov::cg(A, x, b, monitor, M);
  * \endcode
  */
-template <typename IndexType, typename ValueType, typename MemorySpace>
+template <typename MatrixView>
 class cr_smoothed_aggregation
-    : public cusp::linear_operator<ValueType, MemorySpace>
+    : public cusp::linear_operator<typename MatrixView::value_type,
+                                   typename MatrixView::memory_space>
 {
 public:
+    // Types inferred from the view.
+    typedef typename MatrixView::index_type   IndexType;
+    typedef typename MatrixView::value_type   ValueType;
+    typedef typename MatrixView::memory_space MemorySpace;
+
     typedef cusp::cr_matrix<IndexType, ValueType, MemorySpace>  CRMatrix;
+    typedef MatrixView                                           CRMatrixView;
     typedef cusp::csr_matrix<IndexType, ValueType, MemorySpace> CSRMatrix;
     typedef cusp::array1d<ValueType, MemorySpace>               Vector;
     typedef cusp::array1d<IndexType, MemorySpace>               IndexVector;
@@ -77,9 +84,9 @@ public:
     /* \cond */
     struct Level
     {
-        std::shared_ptr<const CRMatrix> A;  // shared ownership; finest level points into caller's matrix
-        CSRMatrix P;         // prolongator  (num_rows × num_coarse)
-        CSRMatrix R;         // restriction  (num_coarse × num_rows)
+        std::shared_ptr<const CRMatrix> A;  // owned coarse-level matrix
+        CSRMatrix P;         // prolongator  (this level → next coarser)
+        CSRMatrix R;         // restriction  (next coarser → this level)
         Vector    B;         // near-nullspace vector (propagated across levels)
         Vector    x;         // V-cycle solution workspace
         Vector    b;         // V-cycle rhs workspace
@@ -89,10 +96,22 @@ public:
     };
     /* \endcond */
 
-    /*! Hierarchy of levels (index 0 = finest). */
+    /*! Coarse levels of the hierarchy (index 0 = first coarse level).
+     *  The fine level is not stored here; it is referenced via \c fine_view. */
     std::vector<Level> levels;
 
     /*! \cond */
+    // Fine-level data — held as a non-owning view; no data is copied.
+    CRMatrixView fine_view;
+    CSRMatrix    fine_P;         // prolongator from fine to first coarse level
+    CSRMatrix    fine_R;         // restriction from first coarse to fine level
+    Vector       fine_B;
+    Vector       fine_x;
+    Vector       fine_b;
+    Vector       fine_residual;
+    Vector       fine_work;
+    double       fine_rho_DinvA;
+
     // Host-side LU factorization of the coarsest matrix.
     cusp::array2d<ValueType, cusp::host_memory> coarse_lu;
     cusp::array1d<int,       cusp::host_memory> coarse_pivot;
@@ -107,9 +126,12 @@ public:
     bool   standard_agg;    ///< true = standard_aggregate, false = mis_aggregate (GPU default)
     /*! \endcond */
 
-    /*! \brief Construct from a CR matrix.
+    /*! \brief Construct from a CR matrix view.
      *
-     * \param A               fine-level matrix in CR format
+     * \param A               non-owning view of the fine-level matrix; the
+     *                        caller must keep the underlying matrix alive for
+     *                        the lifetime of this object.  Use
+     *                        \c cusp::make_cr_const_view to obtain a suitable view.
      * \param theta           strength-of-connection threshold (default 0 = all strong)
      * \param omega           Jacobi / prolongator smoothing weight (default 4/3)
      * \param max_levels      maximum number of AMG levels (default 10)
@@ -118,7 +140,7 @@ public:
      *                        convergence); if false, use mis_aggregate (parallel-friendly
      *                        GPU default, faster build but more CG iterations).  Default false.
      */
-    cr_smoothed_aggregation(const CRMatrix& A,
+    cr_smoothed_aggregation(const CRMatrixView& A,
                              double theta        = 0.0,
                              double omega        = 4.0/3.0,
                              size_t max_levels   = 10,
@@ -135,11 +157,20 @@ public:
 
 private:
 
-    void build_hierarchy(const CRMatrix& A_fine);
-    void extend_hierarchy(const CRMatrix& A);
+    void build_hierarchy(const CRMatrixView& A_fine);
+
+    template <typename MatrixType>
+    void extend_hierarchy_from(const MatrixType& A, Vector& B_parent,
+                                CSRMatrix& P_parent, CSRMatrix& R_parent,
+                                double& rho_parent);
+
     void initialize_coarse_solver();
+
+    template <typename MatrixType>
+    void jacobi_sweep_impl(const MatrixType& A, double rho_DinvA,
+                            const Vector& b, Vector& x, Vector& work);
+
     void vcycle(size_t lvl, const Vector& b, Vector& x);
-    void jacobi_sweep(Level& lev, const Vector& b, Vector& x);
     void coarse_solve(const Vector& b, Vector& x) const;
 };
 
