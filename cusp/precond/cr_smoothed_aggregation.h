@@ -30,6 +30,7 @@
 #include <cusp/csr_matrix.h>
 #include <cusp/array1d.h>
 #include <cusp/array2d.h>
+#include <cusp/monitor.h>
 
 #include <vector>
 
@@ -38,11 +39,14 @@ namespace cusp
 namespace precond
 {
 
-/// Identifies the smoother used in CR-native SA-AMG V-cycle sweeps.
+/// Identifies the smoother used in CR-native SA-AMG cycle sweeps.
 enum class CRSmootherKind { Jacobi, GaussSeidel };
 
 /// Sweep direction for Gauss-Seidel smoothing (ignored for Jacobi).
 enum class CRGSSweep { Forward, Backward, Symmetric };
+
+/// Multigrid cycle type.
+enum class CRCycleKind { V, W, F };
 
 /*!
  * \brief Algebraic multigrid preconditioner using CR format at every level.
@@ -136,8 +140,9 @@ public:
     double        theta;            ///< strength-of-connection threshold (0 = all strong)
     double        omega;            ///< Jacobi / prolongator smoothing weight
     bool          standard_agg;    ///< true = standard_aggregate, false = mis_aggregate (GPU default)
-    CRSmootherKind smoother_kind;  ///< which smoother to apply in V-cycle sweeps
+    CRSmootherKind smoother_kind;  ///< which smoother to apply in cycle sweeps
     CRGSSweep      gs_sweep;       ///< GS sweep direction (ignored for Jacobi)
+    CRCycleKind    cycle_kind;     ///< V, W, or F cycle
     /*! \endcond */
 
     /*! \brief Construct from a CR matrix view.
@@ -161,15 +166,28 @@ public:
                              size_t min_coarse     = 500,
                              bool   standard_agg   = false,
                              CRSmootherKind smoother = CRSmootherKind::Jacobi,
-                             CRGSSweep gs_sweep    = CRGSSweep::Symmetric);
+                             CRGSSweep gs_sweep    = CRGSSweep::Symmetric,
+                             CRCycleKind cycle_kind = CRCycleKind::V);
 
-    /*! \brief Apply one V-cycle as a preconditioner: x = M^{-1} b.
+    /*! \brief Apply one multigrid cycle as a preconditioner: x = M^{-1} b.
      *
      * \param b   right-hand side
      * \param x   output (overwritten; initial value ignored)
      */
     template <typename Array1, typename Array2>
     void operator()(const Array1& b, Array2& x);
+
+    /*! \brief Solve Ax = b using repeated multigrid cycles.
+     *
+     * Unlike \c operator(), this method respects the initial value of \c x as
+     * the starting guess and iterates until the monitor signals convergence.
+     *
+     * \param b        right-hand side
+     * \param x        on entry: initial guess; on exit: approximate solution
+     * \param monitor  convergence monitor (controls tolerance and max iterations)
+     */
+    template <typename Array1, typename Array2>
+    void solve(const Array1& b, Array2& x, cusp::monitor<ValueType>& monitor);
 
 private:
 
@@ -193,7 +211,7 @@ private:
         const cusp::array1d<int, cusp::host_memory>& color_offsets,
         const Vector& b, Vector& x);
 
-    void vcycle(size_t lvl, const Vector& b, Vector& x);
+    void do_cycle(size_t lvl, const Vector& b, Vector& x, CRCycleKind kind);
     void coarse_solve(const Vector& b, Vector& x) const;
 };
 

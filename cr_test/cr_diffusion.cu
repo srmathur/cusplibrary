@@ -343,7 +343,7 @@ double verify_vs_poisson5pt(
 
 int main(int argc, char* argv[])
 {
-    if (argc < 3 || argc > 4) {
+    if (argc < 3 || argc > 5) {
         std::cerr << "Usage: " << argv[0] << " <grid_size> <max_iter> [standard|mis]\n";
         std::cerr << "  standard  — standard_aggregate (better convergence, default)\n";
         std::cerr << "  mis       — mis_aggregate (GPU default, faster build)\n";
@@ -353,6 +353,7 @@ int main(int argc, char* argv[])
     const int    NX  = (int) std::atof(argv[1]);
     const int    max_iter = (int) std::atof(argv[2]);
     const bool   use_standard_agg = (argc < 4 || std::string(argv[3]) != "mis");
+    const bool   relaxation_jacobi = (argc < 5 || std::string(argv[4]) != "gs");
     const int    NY  = NX;
     const int    nCells = NX * NY;
     const double mu  = 1.0;
@@ -498,11 +499,15 @@ int main(int argc, char* argv[])
     }
 
     // ---- CR-native SA preconditioner build ----
-    printf("[CR-SA preconditioner build  (agg=%s)]\n",
-           use_standard_agg ? "standard" : "mis");
+    printf("[CR-SA preconditioner build  (agg=%s) (smoother=%s)]\n",
+           use_standard_agg ? "standard" : "mis", relaxation_jacobi ? "jacobi" : "gauss-seidel");
     cpu.tic();
     cusp::precond::cr_smoothed_aggregation
-        M(cusp::make_cr_const_view(d_cr), 0.0, 4.0/3.0, 10, 500, use_standard_agg);
+      M(cusp::make_cr_const_view(d_cr), 0.0, 4.0/3.0, 10, 500, use_standard_agg,
+        relaxation_jacobi ? cusp::precond::CRSmootherKind::Jacobi : cusp::precond::CRSmootherKind::GaussSeidel,
+        cusp::precond::CRGSSweep::Symmetric,
+        cusp::precond::CRCycleKind::V);
+    
     cudaDeviceSynchronize();
     double t_sa_ms = cpu.toc();
     printf("  Time:   %.1f ms  (wall clock, includes GPU work)\n", t_sa_ms);
@@ -517,7 +522,8 @@ int main(int argc, char* argv[])
 
     printf("[CG solve  (tol=1e-10, max_iter=%d)]\n", max_iter);
     gpu.tic();
-    cusp::krylov::cg(d_cr, x, b, monitor, M);
+    //cusp::krylov::cg(d_cr, x, b, monitor, M);
+    M.solve(b,x,monitor);
     float t_cg_ms = gpu.toc();
 
     const int    iters    = (int)monitor.iteration_count();
