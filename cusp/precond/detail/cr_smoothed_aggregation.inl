@@ -428,7 +428,8 @@ cr_smoothed_aggregation<MatrixView>
                            bool standard_agg_,
                            CRSmootherKind smoother_,
                            CRGSSweep gs_sweep_,
-                           CRCycleKind cycle_kind_)
+                           CRCycleKind cycle_kind_,
+                           bool correction_scaling_)
     : cusp::linear_operator<ValueType, MemorySpace>(A.num_rows, A.num_cols),
       fine_view(A),
       fine_rho_DinvA(0.0),
@@ -439,7 +440,8 @@ cr_smoothed_aggregation<MatrixView>
       standard_agg(standard_agg_),
       smoother_kind(smoother_),
       gs_sweep(gs_sweep_),
-      cycle_kind(cycle_kind_)
+      cycle_kind(cycle_kind_),
+      correction_scaling(correction_scaling_)
 {
     build_hierarchy(A);
 }
@@ -660,6 +662,35 @@ void cr_smoothed_aggregation<MatrixView>
     }
 }
 
+// ---- apply_scaled_correction -----------------------------------------------
+//   If correction_scaling: x += α*c, α = r^T c / c^T A c  (optimal A-projection).
+//   Otherwise:             x += c  (standard unscaled correction).
+//   Precondition when correction_scaling: work contains the saved residual r.
+//   Postcondition: work is clobbered (holds A*c or r depending on branch taken).
+
+template <typename MatrixView>
+template <typename MatrixType>
+void cr_smoothed_aggregation<MatrixView>
+::apply_scaled_correction(const MatrixType& A,
+                           const Vector& c, Vector& work, Vector& x)
+{
+    if (correction_scaling)
+    {
+        // work currently holds r (saved before prolongation).
+        const ValueType r_dot_c = cusp::blas::dot(work, c);
+        cusp::multiply(A, c, work);                              // work = A*c
+        const ValueType c_dot_Ac = cusp::blas::dot(c, work);
+        const ValueType alpha = (c_dot_Ac > ValueType(0))
+                                ? r_dot_c / c_dot_Ac
+                                : ValueType(1);
+        cusp::blas::axpy(c, x, alpha);
+    }
+    else
+    {
+        cusp::blas::axpy(c, x, ValueType(1));
+    }
+}
+
 // ---- do_cycle --------------------------------------------------------------
 //   lvl == 0                → fine level (uses fine_view and fine_* workspaces)
 //   0 < lvl < levels.size() → coarse level levels[lvl-1]
@@ -697,12 +728,14 @@ void cr_smoothed_aggregation<MatrixView>
         cusp::multiply(fine_view, x, fine_residual);
         cusp::blas::axpby(b, fine_residual, fine_residual, ValueType(1), ValueType(-1));
 
+        if (correction_scaling)
+            cusp::copy(fine_residual, fine_work);  // save r; fine_work is idle between smooths
         cusp::multiply(fine_R, fine_residual, levels[0].b);
         cusp::blas::fill(levels[0].x, ValueType(0));
         do_cycle(1, levels[0].b, levels[0].x, kind);
 
-        cusp::multiply(fine_P, levels[0].x, fine_residual);
-        cusp::blas::axpy(fine_residual, x, ValueType(1));
+        cusp::multiply(fine_P, levels[0].x, fine_residual);  // fine_residual = c
+        apply_scaled_correction(fine_view, fine_residual, fine_work, x);
 
         // W/F: second coarse correction.
         if (kind == CRCycleKind::W || kind == CRCycleKind::F)
@@ -710,14 +743,15 @@ void cr_smoothed_aggregation<MatrixView>
             cusp::multiply(fine_view, x, fine_residual);
             cusp::blas::axpby(b, fine_residual, fine_residual, ValueType(1), ValueType(-1));
 
+            if (correction_scaling)
+                cusp::copy(fine_residual, fine_work);
             cusp::multiply(fine_R, fine_residual, levels[0].b);
             cusp::blas::fill(levels[0].x, ValueType(0));
-            // W recurses as W; F uses a plain V-cycle for the second correction.
             do_cycle(1, levels[0].b, levels[0].x,
                      (kind == CRCycleKind::W) ? CRCycleKind::W : CRCycleKind::V);
 
-            cusp::multiply(fine_P, levels[0].x, fine_residual);
-            cusp::blas::axpy(fine_residual, x, ValueType(1));
+            cusp::multiply(fine_P, levels[0].x, fine_residual);  // fine_residual = c2
+            apply_scaled_correction(fine_view, fine_residual, fine_work, x);
         }
 
         CRSA_SMOOTH(fine_view, fine_rho_DinvA, b, x, fine_work,
@@ -733,12 +767,14 @@ void cr_smoothed_aggregation<MatrixView>
         cusp::multiply(*lev.A, x, lev.residual);
         cusp::blas::axpby(b, lev.residual, lev.residual, ValueType(1), ValueType(-1));
 
+        if (correction_scaling)
+            cusp::copy(lev.residual, lev.work);  // save r; lev.work is idle between smooths
         cusp::multiply(lev.R, lev.residual, levels[lvl].b);
         cusp::blas::fill(levels[lvl].x, ValueType(0));
         do_cycle(lvl + 1, levels[lvl].b, levels[lvl].x, kind);
 
-        cusp::multiply(lev.P, levels[lvl].x, lev.residual);
-        cusp::blas::axpy(lev.residual, x, ValueType(1));
+        cusp::multiply(lev.P, levels[lvl].x, lev.residual);  // lev.residual = c
+        apply_scaled_correction(*lev.A, lev.residual, lev.work, x);
 
         // W/F: second coarse correction.
         if (kind == CRCycleKind::W || kind == CRCycleKind::F)
@@ -746,13 +782,15 @@ void cr_smoothed_aggregation<MatrixView>
             cusp::multiply(*lev.A, x, lev.residual);
             cusp::blas::axpby(b, lev.residual, lev.residual, ValueType(1), ValueType(-1));
 
+            if (correction_scaling)
+                cusp::copy(lev.residual, lev.work);
             cusp::multiply(lev.R, lev.residual, levels[lvl].b);
             cusp::blas::fill(levels[lvl].x, ValueType(0));
             do_cycle(lvl + 1, levels[lvl].b, levels[lvl].x,
                      (kind == CRCycleKind::W) ? CRCycleKind::W : CRCycleKind::V);
 
-            cusp::multiply(lev.P, levels[lvl].x, lev.residual);
-            cusp::blas::axpy(lev.residual, x, ValueType(1));
+            cusp::multiply(lev.P, levels[lvl].x, lev.residual);  // lev.residual = c2
+            apply_scaled_correction(*lev.A, lev.residual, lev.work, x);
         }
 
         CRSA_SMOOTH(*lev.A, lev.rho_DinvA, b, x, lev.work,

@@ -140,9 +140,10 @@ public:
     double        theta;            ///< strength-of-connection threshold (0 = all strong)
     double        omega;            ///< Jacobi / prolongator smoothing weight
     bool          standard_agg;    ///< true = standard_aggregate, false = mis_aggregate (GPU default)
-    CRSmootherKind smoother_kind;  ///< which smoother to apply in cycle sweeps
-    CRGSSweep      gs_sweep;       ///< GS sweep direction (ignored for Jacobi)
-    CRCycleKind    cycle_kind;     ///< V, W, or F cycle
+    CRSmootherKind smoother_kind;    ///< which smoother to apply in cycle sweeps
+    CRGSSweep      gs_sweep;         ///< GS sweep direction (ignored for Jacobi)
+    CRCycleKind    cycle_kind;       ///< V, W, or F cycle
+    bool           correction_scaling; ///< scale each coarse correction by optimal α = r^T c / c^T A c
     /*! \endcond */
 
     /*! \brief Construct from a CR matrix view.
@@ -160,14 +161,15 @@ public:
      *                        GPU default, faster build but more CG iterations).  Default false.
      */
     cr_smoothed_aggregation(const CRMatrixView& A,
-                             double theta          = 0.0,
-                             double omega          = 4.0/3.0,
-                             size_t max_levels     = 10,
-                             size_t min_coarse     = 500,
-                             bool   standard_agg   = false,
-                             CRSmootherKind smoother = CRSmootherKind::Jacobi,
-                             CRGSSweep gs_sweep    = CRGSSweep::Symmetric,
-                             CRCycleKind cycle_kind = CRCycleKind::V);
+                             double theta               = 0.0,
+                             double omega               = 4.0/3.0,
+                             size_t max_levels          = 10,
+                             size_t min_coarse          = 500,
+                             bool   standard_agg        = false,
+                             CRSmootherKind smoother    = CRSmootherKind::Jacobi,
+                             CRGSSweep gs_sweep         = CRGSSweep::Symmetric,
+                             CRCycleKind cycle_kind     = CRCycleKind::V,
+                             bool correction_scaling    = false);
 
     /*! \brief Apply one multigrid cycle as a preconditioner: x = M^{-1} b.
      *
@@ -213,6 +215,13 @@ private:
 
     void do_cycle(size_t lvl, const Vector& b, Vector& x, CRCycleKind kind);
     void coarse_solve(const Vector& b, Vector& x) const;
+
+    // Apply x += α*c where α = r^T c / c^T A c when correction_scaling is set,
+    // or x += c otherwise.  On entry work holds the saved residual r (ignored
+    // when correction_scaling is false); on exit work is clobbered.
+    template <typename MatrixType>
+    void apply_scaled_correction(const MatrixType& A,
+                                 const Vector& c, Vector& work, Vector& x);
 };
 
 } // namespace precond
